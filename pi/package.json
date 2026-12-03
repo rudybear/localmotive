@@ -1,0 +1,8 @@
+{
+  "name": "localmotive-pi",
+  "version": "0.1.0",
+  "description": "pi extension for the localmotive gateway: role models, tool-call recorder, output digests, fan-out and compiled scripts",
+  "license": "Apache-2.0",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./index.ts"] }
+}

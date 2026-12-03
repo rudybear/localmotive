@@ -1,0 +1,197 @@
+# localmotive
+
+Make a handful of personal machines behave like one inference service that is honest about
+its own speed.
+
+Local models are benchmarked on short prompts, one request at a time. Coding agents send long
+prompts, several at once. The gap is large: a model that measures around 100 tok/s on a short
+prompt can drop below 20 tok/s under a real agent on the same machine. localmotive sits
+between the agent and your inference hosts and plans around what the hardware actually does.
+
+It has three parts:
+
+- a **gateway** (Python) that routes, queues and fans out requests across your hosts;
+- a **pi extension** (`pi/`) that connects the [pi](https://github.com/badlogic/pi-mono) coding
+  agent to the gateway, records its tool calls and keeps its context small;
+- a **task runner and script compiler** that carry a plan through a local model one small,
+  checked task at a time, and turn commands the agent keeps repeating into single tools.
+
+**Status: early.** The gateway has a test suite on simulated hosts and has been run against a
+real llama.cpp server. vLLM, SGLang and MLX hosts are untested. Routing across several real
+machines is untested.
+
+## What it does today
+
+- **OpenAI-compatible gateway** over any number of hosts (llama.cpp, vLLM, SGLang, MLX, or
+  anything that speaks `/v1/chat/completions`), streaming included.
+- **Routing on measured speed.** Each host has a profile: prompt-reading speed, generation
+  speed at different context depths, and how speed degrades with simultaneous requests. A
+  request goes where it is predicted to finish soonest, counting the slowdown it would cause
+  to requests already running there.
+- **Cache affinity.** A conversation goes back to the host that already holds its prefix, so
+  tens of thousands of tokens are not re-read.
+- **Governor.** Each host has an in-flight limit; extra requests wait at the gateway instead
+  of slowing everything on the host.
+- **Self-correction.** Every response updates the host's profile, so a wrong number in the
+  config converges on reality.
+- **Fan-out.** `POST /v1/map` runs many small schema-constrained calls across the fleet, with
+  an optional reduce step.
+- **Budgets.** `POST /v1/budget` says how many output tokens fit in a time limit on each host.
+- **Decision log.** Every routing choice is stored in SQLite with its prediction and outcome.
+
+In the simulated three-host test (workstation, Spark, Mac profiles; three long conversations
+plus twelve short requests) measured routing finishes in about 38 simulated seconds against
+65 for round-robin. That is a simulation, not a result on real hardware.
+
+## Quick start
+
+```bash
+uv sync
+cp fleet.example.toml fleet.toml        # then edit hosts and speeds
+uv run localmotive serve --fleet fleet.toml --port 8200
+```
+
+Point any OpenAI client at `http://127.0.0.1:8200/v1`. The `model` field selects the route:
+
+| `model` value | Meaning |
+|---|---|
+| `auto` (or any unknown name) | Any host |
+| a role, e.g. `coder`, `tools`, `worker` | Any host with that role |
+| a real model name | Hosts serving that model |
+| `host:<name>` | That host only |
+
+Other endpoints: `GET /fleet` (live state and totals), `GET /fleet/decisions`,
+`POST /v1/map`, `POST /v1/budget`.
+
+To try it without real servers:
+
+```bash
+uv run localmotive sim --name fast --port 8301 --gen-tps 100 --concurrency-scale 2=0.45
+uv run localmotive sim --name wide --port 8302 --gen-tps 25 --concurrency-scale 2=0.9,8=0.6 --slots 8
+```
+
+To measure a real host (this sends real load to it):
+
+```bash
+uv run localmotive bench workstation --fleet fleet.toml --depths 1000,8000,32000 --concurrency 1,2,4
+```
+
+### Fan-out example
+
+```bash
+curl -s localhost:8200/v1/map -H 'Content-Type: application/json' -d '{
+  "items": ["text of file one", "text of file two"],
+  "instruction": "Summarise this file.",
+  "schema": {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}},
+  "reduce": {"instruction": "Merge these summaries.", "role": "coder"}
+}'
+```
+
+## Using it with pi
+
+```bash
+npm install -g @mariozechner/pi-coding-agent
+pi -e /path/to/localmotive/pi/index.ts --model localmotive/coder
+```
+
+The extension:
+
+- registers every gateway role as a model (`localmotive/coder`, `localmotive/worker`, ...) with
+  a deliberately small working context, so pi compacts early instead of letting the context grow;
+- records every tool call and model call to `.localmotive/trace.jsonl`;
+- shortens long tool output and keeps the full text in `.localmotive/out/`;
+- adds `lm_map` (apply one instruction to many files in parallel, off the main context) and
+  `lm_ask` (a second opinion from another role in a fresh context);
+- registers compiled scripts from `.localmotive/scripts/` as tools;
+- tells the model when a reply was cut off at the output limit, so it continues in smaller steps.
+
+Settings: `LOCALMOTIVE_URL`, `LOCALMOTIVE_API_KEY`, `LOCALMOTIVE_CONTEXT` (default 64000),
+`LOCALMOTIVE_MAX_OUTPUT` (default 16384), `LOCALMOTIVE_DIGEST` (default 6000 characters).
+
+## Running a plan
+
+Long unattended sessions are where local models fail. `localmotive work` avoids them: each
+task runs in a fresh agent session that sees only the project's context files and its own
+instructions, and is done only when its check command passes. A failed check starts another
+fresh session that is given the failure output. Passing tasks are committed to git.
+
+```toml
+# plan.toml
+[project]
+model = "localmotive/coder"
+context = ["SPEC.md"]
+attempts = 3
+
+[[task]]
+id = "lexer"
+check = "uv run pytest -q tests/test_lexer.py"
+prompt = "Create the lexer described in the spec. Read tests/test_lexer.py first."
+```
+
+```bash
+uv run localmotive work plan.toml            # resumable: finished tasks are skipped
+uv run localmotive work plan.toml --report   # time, model calls and tokens per task
+```
+
+Write the checks yourself (or with a stronger model). A local model marking its own work is
+not a check.
+
+## Script compiler
+
+After each task the runner mines `.localmotive/trace.jsonl` for shell commands, or short
+sequences of them, that the agent ran three or more times. Each becomes
+`.localmotive/scripts/<name>.sh` with a manifest, and in later sessions the agent sees one
+tool (`script_<name>`) that runs it and returns only the exit code and the end of the output.
+
+```bash
+uv run localmotive scripts mine      # show candidates
+uv run localmotive scripts compile   # write, replay once, keep the ones that run
+```
+
+Scripts are built from the recorded commands, not written by a model. Commands that delete,
+move, install, push or redirect output are never compiled. A script that stops working is
+retired automatically and the agent goes back to plain commands.
+
+## Things local models need that this handles
+
+- **Runaway thinking.** Some models can spend a whole reply budget on reasoning and answer
+  nothing. `extra_body` and `role_body` in the fleet file set request fields per host or per
+  role, for example `chat_template_kwargs = { enable_thinking = false }`.
+- **Shared servers.** `yield_external = true` on a llama.cpp host makes the gateway wait while
+  other clients are using that server, instead of slowing them down.
+- **Overlapping requests.** `max_inflight` queues extra requests at the gateway.
+
+## Roadmap
+
+| Step | State |
+|---|---|
+| Gateway core, profiler, telemetry | done |
+| Routing: affinity, cost model, governor, budgets, decision log | done (several real hosts untested) |
+| Fan-out endpoint | done |
+| Integration against real hosts | llama.cpp done; vLLM, SGLang, MLX untested |
+| pi extension: role models, recorder, digests, fan-out, second opinion | done |
+| Task runner with checked tasks | done |
+| Script compiler | done (sequences and one-parameter templates) |
+| Classifier decider (small routing model) | not started |
+| Evaluation: tokens and wall-clock per solved task | not started |
+| Learned decider trained on the decision log | not started |
+
+## Limits to know about
+
+- Cache affinity is inferred from routing history, and it only credits a cached prefix to the
+  same conversation.
+- Token counts before a request are estimated from characters and calibrated from responses.
+- The pitch is efficiency, not higher benchmark scores.
+
+## Non-goals
+
+Not a model server, not a way to split one model across machines, not a Kubernetes control
+plane, not a new coding agent.
+
+## Development
+
+```bash
+uv run pytest
+```
+
+Licence: Apache-2.0.

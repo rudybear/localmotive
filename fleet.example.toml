@@ -1,0 +1,52 @@
+# Copy to fleet.toml and edit. Speeds are single-request baselines; `localmotive bench <host>`
+# prints a measured [hosts.<name>.speed] block you can paste in.
+
+[gateway]
+# api_key_file = "~/.config/localmotive/api-key"   # clients must send this as a Bearer token
+db_path = "localmotive.sqlite"
+default_expected_output = 400
+
+# Workstation GPU: fastest single stream and fastest prompt reading, holds deep context.
+# Example numbers only: run `localmotive bench workstation` and paste the measured block.
+[hosts.workstation]
+engine = "llamacpp"
+base_url = "http://workstation.local:8080"
+model = "my-coder-model"
+api_key_file = "~/.config/localmotive/workstation-key"
+roles = ["coder", "tools", "review"]
+context = 262144
+slots = 4
+max_inflight = 1          # with MTP speculation, overlapping requests cost more than they gain
+[hosts.workstation.speed]
+prompt_tps = 1700
+gen_tps = [[1000, 100], [100000, 65]]
+concurrency_scale = { "1" = 1.0, "4" = 0.2 }
+
+# DGX Spark: slow single stream, good total throughput across many streams.
+# Placeholder numbers from published community benchmarks, not measured here: run bench.
+[hosts.spark1]
+engine = "vllm"
+base_url = "http://spark1.local:8000"
+model = "my-worker-model"
+roles = ["worker"]
+context = 131072
+slots = 8
+max_inflight = 8
+[hosts.spark1.speed]
+prompt_tps = 2600
+gen_tps = [[1000, 28], [100000, 20]]
+concurrency_scale = { "1" = 1.0, "4" = 0.75, "8" = 0.59 }
+
+# Mac: moderate generation, slow prompt reading; keep its prompts short.
+# Placeholder numbers from a published review, not measured here: run bench.
+[hosts.mac]
+engine = "mlx"
+base_url = "http://mac.local:8080"
+model = "my-model-mlx"
+roles = ["review", "worker"]
+context = 131072
+slots = 2
+max_inflight = 1
+[hosts.mac.speed]
+prompt_tps = 850
+gen_tps = [[1000, 47], [8000, 36]]
