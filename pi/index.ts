@@ -12,6 +12,7 @@
  *   LOCALMOTIVE_URL       gateway address (default http://127.0.0.1:8200)
  *   LOCALMOTIVE_API_KEY   gateway key, if it has one
  *   LOCALMOTIVE_CONTEXT   working context pi should assume (default 64000 tokens)
+ *   LOCALMOTIVE_BASH_TIMEOUT  default time limit for shell commands, in seconds (default 180; 0 = none)
  *   LOCALMOTIVE_DIGEST    longest tool output passed to the model, in characters (default 6000; 0 = off)
  */
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -24,6 +25,7 @@ const URL_ = (process.env.LOCALMOTIVE_URL ?? "http://127.0.0.1:8200").replace(/\
 const KEY = process.env.LOCALMOTIVE_API_KEY ?? "";
 const WORK_CONTEXT = Number(process.env.LOCALMOTIVE_CONTEXT ?? 64000);
 const DIGEST = Number(process.env.LOCALMOTIVE_DIGEST ?? 6000);
+const BASH_TIMEOUT = Number(process.env.LOCALMOTIVE_BASH_TIMEOUT ?? 180); // seconds; 0 = no default
 const FILE_LIMIT = 60_000; // characters of one file sent to lm_map / lm_ask
 
 const headers = (): Record<string, string> => ({
@@ -148,6 +150,12 @@ export default async function (pi: ExtensionAPI) {
         /* not streaming any more: nothing to continue */
       }
     }
+  });
+
+  // ---- guard rails for shell commands ---------------------------------------------------------
+  // Half-written programs loop forever. Give every command a time limit unless the model set one.
+  pi.on("tool_call", async (e: any) => {
+    if (e.toolName === "bash" && BASH_TIMEOUT > 0 && !e.input.timeout) e.input.timeout = BASH_TIMEOUT;
   });
 
   // ---- output digests ----------------------------------------------------------------------

@@ -14,6 +14,9 @@ Plan file (TOML):
     context = ["SPEC.md"]          # files given to every task
     check = "uv run pytest -q"     # default check
     attempts = 3
+    timeout_s = 1800               # per agent session
+    check_timeout_s = 600
+    memory_max = "16G"             # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
 
     [[task]]
@@ -26,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 import tomllib
@@ -64,12 +68,46 @@ def _ext_path() -> str:
     raise FileNotFoundError("pi extension not found; set LOCALMOTIVE_PI_EXT to pi/index.ts")
 
 
-def _run_check(cmd: str, cwd: Path, timeout_s: float = 900) -> tuple[bool, str]:
+def _bounded(cmd: list[str], mem: str | None) -> list[str]:
+    """Run under a memory-limited systemd scope when possible: a looping program must not eat the machine."""
+    if mem and shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "--", *cmd]
+    return cmd
+
+
+def _run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None) -> tuple[int | None, str, str]:
+    """Run to completion or kill the whole process group. Returns (exit code or None on timeout, out, err)."""
+    p = subprocess.Popen(_bounded(cmd, mem), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL, text=True, start_new_session=True)
     try:
-        r = subprocess.run(["bash", "-c", cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout_s)
+        out, err = p.communicate(timeout=timeout_s)
+        return p.returncode, out, err
     except subprocess.TimeoutExpired:
-        return False, f"check timed out after {timeout_s:.0f}s"
-    return r.returncode == 0, (r.stdout + r.stderr)[-6000:]
+        return None, *_kill_group(p)
+    except BaseException:
+        _kill_group(p)
+        raise
+
+
+def _kill_group(p: subprocess.Popen) -> tuple[str, str]:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            return p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            continue
+    return "", ""
+
+
+def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = None) -> tuple[bool, str]:
+    code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem)
+    if code is None:
+        return False, (out + err)[-5000:] + f"\n[check killed: still running after {timeout_s:.0f}s; look for an endless loop]"
+    return code == 0, (out + err)[-6000:]
 
 
 def _tokens_since(project: Path, offset: int) -> tuple[dict, int]:
@@ -133,6 +171,8 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not gi.exists():
             gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
     model = proj.get("model", "localmotive/coder")
+    mem = proj.get("memory_max", "16G") or None
+    check_timeout = float(proj.get("check_timeout_s", 600))
     context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
     failed = 0
     for task in tasks:
@@ -144,24 +184,26 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         _, offset = _tokens_since(root, 0)
         t0 = time.monotonic()
         ok, out, attempt = False, "", 0
+        # Unfinished work from an interrupted run: tell the first attempt how its check fails.
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=root,
+                               capture_output=True, text=True).stdout.strip()
+        leftover = _run_check(task.check, root, check_timeout, mem)[1] if dirty else ""
         # A task whose check already passes (resumed run) still gets one attempt: checks can be loose.
         for attempt in range(1, task.attempts + 1):
             prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + _RULES.format(check=task.check)
             if proj.get("rules"):
                 prompt += "\n" + proj["rules"].strip()
-            if attempt > 1:
+            if attempt > 1 or leftover:
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
-                           f"files. End of the check output:\n```\n{out[-3500:]}\n```\nFind the cause and fix it.")
+                           f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
+                           f"Find the cause and fix it.")
             log(f"[{task.id}] attempt {attempt}/{task.attempts}")
-            try:
-                r = subprocess.run([pi_bin, "-e", _ext_path(), "--model", model, "--no-session", "-nc",
-                                    "-p", *context, prompt],
-                                   cwd=root, capture_output=True, text=True, timeout=task.timeout_s,
-                                   stdin=subprocess.DEVNULL)
-                (state_dir / f"last-{task.id}.txt").write_text(r.stdout[-8000:] + "\n--- stderr ---\n" + r.stderr[-4000:])
-            except subprocess.TimeoutExpired:
-                log(f"[{task.id}] agent timed out after {task.timeout_s:.0f}s")
-            ok, out = _run_check(task.check, root)
+            code, pout, perr = _run([pi_bin, "-e", _ext_path(), "--model", model, "--no-session", "-nc",
+                                     "-p", *context, prompt], root, task.timeout_s, mem)
+            (state_dir / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
+            if code is None:
+                log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s")
+            ok, out = _run_check(task.check, root, check_timeout, mem)
             if ok:
                 break
             log(f"[{task.id}] check failed")

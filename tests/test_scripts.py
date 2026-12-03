@@ -53,3 +53,14 @@ def test_parameter_template(tmp_path):
     cands = mine(tmp_path, min_count=3)
     assert len(cands) == 1 and cands[0].params == ["arg"]
     assert cands[0].commands == ['python3 -m pytest "$1"']
+
+
+def test_runner_kills_runaway_check_and_its_children(tmp_path):
+    import time
+    from localmotive.work import _run_check
+    (tmp_path / "spin.sh").write_text("sleep 300 &\nsleep 300\n")
+    t0 = time.monotonic()
+    ok, out = _run_check("bash spin.sh", tmp_path, timeout_s=1.0, mem=None)
+    assert ok is False and "check killed" in out and time.monotonic() - t0 < 10
+    ok, out = _run_check("echo fine", tmp_path, timeout_s=10, mem="1G")
+    assert ok is True and "fine" in out
