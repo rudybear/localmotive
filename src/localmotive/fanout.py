@@ -27,26 +27,42 @@ def _response_format(schema: dict | None, name: str) -> dict:
 
 async def _one(gw: Gateway, role: str, instruction: str, text: str, schema: dict | None,
                max_tokens: int, name: str) -> dict:
-    body = {"model": role, "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": text}],
-            **_response_format(schema, name)}
-    try:
-        status, data, meta = await gw.chat(body)
-    except NoCandidates:
-        return {"error": f"no host can serve role {role!r} for this item", "host": None}
-    if status != 200:
-        return {"error": (data.get("error") or {}).get("message", f"http {status}"), "host": meta["host"]}
-    content = data["choices"][0]["message"].get("content") or ""
-    res = {"host": meta["host"], "seconds": round(meta["actual_s"], 3),
-           "prompt_tokens": meta["prompt_tokens"], "completion_tokens": meta["completion_tokens"]}
-    if schema:
+    """One item. A reply cut off at the token limit, or one that is not valid JSON, gets one
+    more try (with twice the room if it was cut off) before it counts as failed."""
+    as_role = role if role in gw.fleet.roles() else "worker"
+    res: dict = {}
+    for attempt in (1, 2):
+        body = {"model": role, "max_tokens": max_tokens,
+                "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": text}],
+                **_response_format(schema, name)}
         try:
-            res["output"] = json.loads(content)
-        except ValueError:
-            res["error"] = "reply was not valid JSON"
+            status, data, meta = await gw.chat(body, as_role=as_role)
+        except NoCandidates:
+            return {"error": f"no host can serve role {role!r} for this item", "host": None}
+        if status != 200:
+            return {"error": (data.get("error") or {}).get("message", f"http {status}"), "host": meta["host"]}
+        choice = data["choices"][0]
+        content = choice["message"].get("content") or ""
+        res = {"host": meta["host"], "seconds": round(meta["actual_s"] + res.get("seconds", 0), 3),
+               "prompt_tokens": meta["prompt_tokens"] + res.get("prompt_tokens", 0),
+               "completion_tokens": meta["completion_tokens"] + res.get("completion_tokens", 0),
+               "attempts": attempt}
+        cut = choice.get("finish_reason") == "length"
+        if schema:
+            try:
+                res["output"] = json.loads(content)
+                return res
+            except ValueError:
+                res["error"] = (f"reply cut off at {max_tokens} tokens" if cut else "reply was not valid JSON")
+                res["raw"] = content[:2000]
+        elif cut:
+            res["error"] = f"reply cut off at {max_tokens} tokens"
             res["raw"] = content[:2000]
-    else:
-        res["output"] = content
+        else:
+            res["output"] = content
+            return res
+        if cut:
+            max_tokens *= 2
     return res
 
 

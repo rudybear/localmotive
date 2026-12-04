@@ -40,6 +40,8 @@ def make_sim(speed: Speed, *, slots: int = 1, time_scale: float = 1.0, chars_per
     app.state.read_tokens = 0
     app.state.external = 0               # slots pretended busy by some other client
     app.state.cache: list[str] = []      # most recent prompt per slot
+    app.state.needs_tokens = 0           # replies with a smaller max_tokens come back cut off
+    app.state.bodies: list[dict] = []    # request bodies as received
 
     async def nap(seconds: float) -> None:
         await asyncio.sleep(max(0.0, seconds) / time_scale)
@@ -78,6 +80,10 @@ def make_sim(speed: Speed, *, slots: int = 1, time_scale: float = 1.0, chars_per
         n_out = int(body.get("max_tokens") or 100)
         schema = ((body.get("response_format") or {}).get("json_schema") or {}).get("schema")
         text = json.dumps(_from_schema(schema)) if schema else None
+        app.state.bodies.append(body)
+        cut = n_out < app.state.needs_tokens
+        if cut and text:
+            text = text[: len(text) // 2]
 
         app.state.requests += 1
         app.state.active += 1
@@ -132,7 +138,7 @@ def make_sim(speed: Speed, *, slots: int = 1, time_scale: float = 1.0, chars_per
             app.state.active -= 1
         return JSONResponse({
             "object": "chat.completion", "model": body.get("model"),
-            "choices": [{"index": 0, "finish_reason": "stop",
+            "choices": [{"index": 0, "finish_reason": "length" if cut else "stop",
                          "message": {"role": "assistant", "content": text or "tok " * n_out}}],
             "usage": usage(),
             "x_sim": {"read_s": (t_read - t0) * time_scale, "gen_s": (t_end - t_read) * time_scale}})

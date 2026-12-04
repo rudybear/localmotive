@@ -304,3 +304,22 @@ async def test_expected_reply_length_is_learned(rig):
             await c.post(url + "/v1/chat/completions", json={**body, "messages": [{"role": "user", "content": f"q{i}"}]})
     assert gw.expected_out(body) == 100                       # the simulator answers with 100 tokens
     assert gw.expected_out({**body, "max_tokens": 40}) == 40
+
+
+async def test_map_retries_cut_off_replies_and_keeps_worker_settings_when_pinned(rig):
+    rig.add("pc", gen_tps=100.0, roles=("coder", "worker"))
+    rig.hosts["pc"].role_body = {"worker": {"lean": True}}
+    rig.sims["pc"].app.state.needs_tokens = 100      # anything shorter comes back cut off
+    url, _ = rig.gateway()
+    schema = {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
+    async with httpx.AsyncClient(timeout=120) as c:
+        r = await c.post(url + "/v1/map", json={"items": ["a", "b"], "instruction": "Title it.", "schema": schema,
+                                                "role": "host:pc", "max_tokens": 60})
+        out = r.json()
+        assert out["stats"]["failed"] == 0, out
+        assert all(x["attempts"] == 2 and x["output"] == {"title": "sim"} for x in out["results"])
+        assert all(b.get("lean") is True for b in rig.sims["pc"].app.state.bodies)   # pinned, still a worker call
+        r = await c.post(url + "/v1/map", json={"items": ["c"], "instruction": "Title it.", "schema": schema,
+                                                "max_tokens": 10})
+        bad = r.json()["results"][0]
+        assert bad["error"] == "reply cut off at 20 tokens" and bad["attempts"] == 2

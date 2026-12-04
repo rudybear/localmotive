@@ -114,9 +114,9 @@ class Gateway:
             await asyncio.sleep(self.fleet.settings.yield_poll_s)
         return time.monotonic() - t0
 
-    def _forward_body(self, body: dict, ctx: Ctx, stream: bool) -> tuple[dict, bool]:
+    def _forward_body(self, body: dict, ctx: Ctx, stream: bool, as_role: str | None = None) -> tuple[dict, bool]:
         host = ctx.state.host
-        fwd = {**host.extra_body, **host.role_body.get(str(body.get("model")), {}), **body}
+        fwd = {**host.extra_body, **host.role_body.get(as_role or str(body.get("model")), {}), **body}
         fwd["model"] = ctx.state.host.model
         injected = False
         if stream:
@@ -184,13 +184,16 @@ class Gateway:
         exclude.add(ctx.host)
 
     # --- non-streaming ----------------------------------------------------------
-    async def chat(self, body: dict) -> tuple[int, dict, dict]:
-        """Returns (http status, response json, routing meta). Raises NoCandidates."""
+    async def chat(self, body: dict, as_role: str | None = None) -> tuple[int, dict, dict]:
+        """Returns (http status, response json, routing meta). Raises NoCandidates.
+
+        as_role applies that role's request settings even when the target is a pinned host or model.
+        """
         exclude: set[str] = set()
         while True:
             ctx = await self._start(body, exclude)
             try:
-                fwd, _ = self._forward_body(body, ctx, stream=False)
+                fwd, _ = self._forward_body(body, ctx, stream=False, as_role=as_role)
                 r = await self.client.post(ctx.state.host.base_url + "/v1/chat/completions",
                                            json=fwd, headers=self._headers(ctx))
             except _CONN_ERRORS:
