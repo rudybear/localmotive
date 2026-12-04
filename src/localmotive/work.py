@@ -280,7 +280,7 @@ class _Run:
         for n, model in enumerate(others, 1):
             lane = self.state / "race" / str(n)
             lane.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["rsync", "-a", "--delete", *skip, f"{self.root}/", f"{lane}/"], check=False)
+            subprocess.run(["rsync", "-a", "--no-times", "--checksum", "--delete", *skip, f"{self.root}/", f"{lane}/"], check=False)
             lanes.append((model, lane))
         stop = threading.Event()
 
@@ -323,7 +323,7 @@ class _Run:
             return False, main_out
         model, cwd = winner
         if cwd != self.root:
-            subprocess.run(["rsync", "-a", "--delete", "--exclude=.localmotive", *skip, f"{cwd}/", f"{self.root}/"],
+            subprocess.run(["rsync", "-a", "--no-times", "--checksum", "--delete", "--exclude=.localmotive", *skip, f"{cwd}/", f"{self.root}/"],
                            check=False)
             if (cwd / ".localmotive" / "notes.md").exists():
                 shutil.copyfile(cwd / ".localmotive" / "notes.md", self.state / "notes.md")
