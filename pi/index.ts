@@ -316,6 +316,37 @@ export default async function (pi: ExtensionAPI) {
     },
   });
 
+  // ---- run_check: the task's own definition of done ---------------------------------------
+  const CHECK = process.env.LOCALMOTIVE_CHECK;
+  if (CHECK) {
+    pi.registerTool({
+      name: "run_check",
+      label: "Run the task check",
+      description:
+        `Runs the command that decides whether the current task is done: ${CHECK}. ` +
+        "Returns pass or fail and the end of the output. Takes no arguments.",
+      promptSnippet: "Run the task's check command and get pass/fail with the end of the output",
+      promptGuidelines: ["Use run_check instead of typing the task's check command into bash."],
+      parameters: Type.Object({}),
+      async execute(_id, _params, signal, _onUpdate, ctx) {
+        const limit = Number(process.env.LOCALMOTIVE_CHECK_TIMEOUT ?? 600);
+        const res = await new Promise<{ code: number; out: string }>((done) => {
+          const p = spawn("timeout", ["-k", "5", String(limit), "bash", "-c", CHECK], { cwd: ctx.cwd, signal });
+          let out = "";
+          p.stdout.on("data", (d) => (out += d));
+          p.stderr.on("data", (d) => (out += d));
+          p.on("error", (e) => done({ code: 127, out: out + String(e) }));
+          p.on("close", (code) => done({ code: code ?? 137, out }));
+        });
+        writeFileSync(join(dir(ctx.cwd, "out"), "run_check.txt"), res.out);
+        if (res.code === 0) return { content: [{ type: "text", text: `PASS\n${tail(res.out, 4)}` }], details: { code: 0 } };
+        const why = res.code === 124 ? ` (still running after ${limit}s: an endless loop?)`
+          : res.code === 137 ? " (killed: out of memory or runaway process?)" : "";
+        throw new Error(`FAIL, exit code ${res.code}${why}\n${tail(res.out, 70)}\n[full output: .localmotive/out/run_check.txt]`);
+      },
+    });
+  }
+
   // ---- compiled scripts --------------------------------------------------------------------
   // `localmotive scripts compile` writes .localmotive/scripts/<name>.sh and <name>.json.
   const registered = new Set<string>();

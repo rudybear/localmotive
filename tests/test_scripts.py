@@ -64,3 +64,33 @@ def test_runner_kills_runaway_check_and_its_children(tmp_path):
     assert ok is False and "check killed" in out and time.monotonic() - t0 < 10
     ok, out = _run_check("echo fine", tmp_path, timeout_s=10, mem="1G")
     assert ok is True and "fine" in out
+
+
+def test_normalises_wrappers_and_ignores_code_templates(tmp_path):
+    from localmotive.scripts import normalise
+    root = str(tmp_path)
+    assert normalise(f"cd {root} && timeout 60 uv run pytest -q tests/a.py 2>&1 | tail -20", root) == "uv run pytest -q tests/a.py"
+    assert normalise("timeout 120 uv run pytest -x -q 2>&1", root) == "uv run pytest -x -q"
+    assert normalise("uv run pytest -q | head -n 5", root) == "uv run pytest -q"
+    _trace(tmp_path, {"a": [f"cd {root} && timeout 60 uv run pytest -q 2>&1 | tail -5", "uv run pytest -q",
+                            "timeout 30 uv run pytest -q | tail -3",
+                            'python3 -c "print(1)"', 'python3 -c "print(2)"', 'python3 -c "import os"']})
+    cands = mine(tmp_path, min_count=3)
+    assert [c.commands for c in cands] == [["uv run pytest -q"]]
+
+
+def test_code_map_outlines_python_and_skips_test_bodies(tmp_path):
+    from localmotive.codemap import build_map
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "core.py").write_text(
+        "import os\n\nclass Store(Base):\n    def get(self, key: str, default=None):\n        pass\n\n"
+        "def helper(a, *, b: int = 2) -> int:\n    return a\n")
+    (tmp_path / "pkg" / "broken.py").write_text("def oops(:\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_core.py").write_text("def test_a():\n    pass\n")
+    (tmp_path / "README.md").write_text("# hi\n")
+    m = build_map(tmp_path)
+    assert "pkg/core.py (9 lines)" in m and "3: class Store(Base)" in m
+    assert "4: def get(self, key: str, default=None)" in m and "7: def helper(a, *, b: int=2)" in m
+    assert "does not parse" in m and "tests/test_core.py (3 lines)" in m and "test_a" not in m
+    assert "README.md" in m

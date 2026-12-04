@@ -16,6 +16,7 @@ Plan file (TOML):
     attempts = 3
     timeout_s = 1800               # per agent session
     check_timeout_s = 600
+    map = true                     # give every session a generated outline of the project
     memory_max = "8G"              # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
 
@@ -36,6 +37,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .codemap import build_map
 from .scripts import compile_project
 
 _RULES = """Rules for this task:
@@ -48,7 +50,8 @@ _RULES = """Rules for this task:
   then add the rest with further edits. One very long reply can be cut off and lose the work.
 - A program you just wrote can hang or eat memory. Run tests with `-x` so the first failure stops the
   run, and if a command is killed or times out, suspect an endless loop or unbounded recursion in your code.
-- The task is finished only when this command succeeds: `{check}`. Run it before you stop.
+- The task is finished only when this command succeeds: `{check}`.
+  The run_check tool runs exactly that command; use it before you stop.
 - When it passes, reply with a two-line summary of what you changed and stop."""
 
 
@@ -80,10 +83,12 @@ def _bounded(cmd: list[str], mem: str | None) -> list[str]:
     return cmd
 
 
-def _run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None) -> tuple[int | None, str, str]:
+def _run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None,
+         env: dict | None = None) -> tuple[int | None, str, str]:
     """Run to completion or kill the whole process group. Returns (exit code or None on timeout, out, err)."""
     p = subprocess.Popen(_bounded(cmd, mem), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+                         stdin=subprocess.DEVNULL, text=True, start_new_session=True,
+                         env={**os.environ, **env} if env else None)
     try:
         out, err = p.communicate(timeout=timeout_s)
         return p.returncode, out, err
@@ -181,6 +186,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
     model = proj.get("model", "localmotive/coder")
     mem = proj.get("memory_max", "8G") or None
     check_timeout = float(proj.get("check_timeout_s", 600))
+    use_map = bool(proj.get("map", True))
     context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
     failed = 0
     for task in tasks:
@@ -212,8 +218,14 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
                            f"Find the cause and fix it.")
             log(f"[{task.id}] attempt {attempt}/{task.attempts}")
+            attach = list(context)
+            if use_map:
+                (state_dir / "MAP.md").write_text(build_map(root) + "\n")
+                attach.append("@.localmotive/MAP.md")
             code, pout, perr = _run([pi_bin, "-e", _ext_path(), "--model", model, "--no-session", "-nc",
-                                     "-p", *context, prompt], root, task.timeout_s, mem)
+                                     "-p", *attach, prompt], root, task.timeout_s, mem,
+                                    env={"LOCALMOTIVE_CHECK": task.check,
+                                         "LOCALMOTIVE_CHECK_TIMEOUT": str(int(check_timeout))})
             (state_dir / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
             if code is None:
                 log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s")

@@ -65,12 +65,21 @@ def eligible(cmd: str) -> bool:
     return bool(lead) and lead[0] not in _EXPLORE
 
 
-def _strip_cd(cmd: str, root: str) -> str:
-    """Agents often prefix `cd <project> &&`; scripts already run in the project directory."""
-    m = re.match(r"^cd\s+(\S+)\s*&&\s*(.+)$", cmd)
+def normalise(cmd: str, root: str) -> str:
+    """Reduce the ways agents wrap the same command to one form.
+
+    `cd <project> && timeout 60 uv run pytest -q 2>&1 | tail -20` and `uv run pytest -q` are the
+    same pipeline step: scripts already run in the project directory, set their own limits and
+    digest their own output.
+    """
+    cmd = " ".join(cmd.split())
+    m = re.match(r"^cd\s+(\S+)\s*(?:&&|;)\s*(.+)$", cmd)
     if m and root and Path(m.group(1)).expanduser().resolve() == Path(root).resolve():
-        return m.group(2).strip()
-    return cmd
+        cmd = m.group(2).strip()
+    cmd = re.sub(r"^timeout\s+(?:-\S+\s+)*\d+[smh]?\s+", "", cmd)
+    cmd = re.sub(r"(?:\s*2>&1)?\s*\|\s*(?:tail|head)(?:\s+-n?\s*\d+)?\s*$", "", cmd)
+    cmd = re.sub(r"\s*2>&1\s*$", "", cmd)
+    return cmd.strip()
 
 
 def load_runs(project: Path) -> dict[str, list[str]]:
@@ -86,8 +95,8 @@ def load_runs(project: Path) -> dict[str, list[str]]:
             continue
         if row.get("type") != "tool" or row.get("tool") != "bash":
             continue
-        cmd = " ".join(str((row.get("args") or {}).get("command", "")).split())
-        cmd = _strip_cd(cmd, str(project))
+        raw = str((row.get("args") or {}).get("command", ""))
+        cmd = "" if "\n" in raw.strip() else normalise(raw, str(project))
         # A non-eligible command breaks a sequence, so sequences are truly consecutive.
         runs[row.get("session", "?")].append(cmd if eligible(cmd) else "")
     return runs
@@ -127,6 +136,9 @@ def _templates(runs: dict[str, list[str]], min_count: int, taken: set[str]) -> l
     out = []
     for (n, i, rest), variants in groups.items():
         if len(variants) < 2 or sum(variants.values()) < min_count or set(variants) & taken:
+            continue
+        # The varying word must look like a name or a path, never like code or a whole command.
+        if not all(re.fullmatch(r"[\w./:@=,+-]+", _first_words(v)[i]) for v in variants):
             continue
         words = list(rest[:i]) + ['"$1"'] + list(rest[i:])
         out.append(Candidate([" ".join(shlex.quote(w) if w != '"$1"' else w for w in words)],
