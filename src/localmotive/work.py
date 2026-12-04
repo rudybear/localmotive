@@ -163,12 +163,17 @@ def ask_model(role: str, system: str, text: str, schema: dict | None = None, max
         headers["Authorization"] = "Bearer " + os.environ["LOCALMOTIVE_API_KEY"]
     for target in dict.fromkeys((role, "coder") if fallback else (role,)):   # no reviewer: the coder reviews itself
         body["model"] = target
-        try:
-            req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
-            with urllib.request.urlopen(req, timeout=900) as r:
-                return json.load(r)["choices"][0]["message"].get("content") or ""
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
-            continue
+        for room in (max_tokens, max_tokens * 3):     # a thinking model can spend the first budget on thought
+            body["max_tokens"] = room
+            try:
+                req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
+                with urllib.request.urlopen(req, timeout=1800) as r:
+                    choice = json.load(r)["choices"][0]
+            except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
+                break
+            text = choice["message"].get("content") or ""
+            if text.strip() or choice.get("finish_reason") != "length":
+                return text
     return ""
 
 
