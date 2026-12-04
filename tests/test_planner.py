@@ -11,16 +11,27 @@ def test_environment_probe_reports_tools():
     assert "## Tools on PATH" in text and "python3" in text
 
 
-def test_bootstrap_plan_loads_and_has_review_stages(tmp_path):
+def test_bootstrap_plans_load_and_tests_are_split_by_stage(tmp_path):
+    from localmotive.planner import criteria_by_stage, write_tests_plan
     goal = tmp_path / "goal.txt"
     goal.write_text("a small tool")
     boot = write_bootstrap(tmp_path / "proj", goal)
     root, proj, tasks = load_plan(boot)
     assert root == (tmp_path / "proj").resolve() and (root / "GOAL.md").read_text() == "a small tool"
-    assert [t.id for t in tasks] == ["feasibility", "spec", "spec-review", "tests", "tests-review", "plan"]
+    assert [t.id for t in tasks] == ["feasibility", "spec", "spec-review"]
     assert tasks[2].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[2].critique["ask"]
-    assert all(t.free_tests for t in tasks) and 'prompt = """' in tasks[5].prompt
     assert (root / ".localmotive" / "environment.md").exists()
+
+    spec = ("## Acceptance criteria\n- AC-1 [S1] — builds\n- AC-2 [S2] — renders; see AC-1\n"
+            "- AC-3 (stage 2): shades\n- AC-4 — loose\n## Build stages\n1. a\n2. b\n")
+    assert criteria_by_stage(spec) == {0: ["AC-4"], 1: ["AC-1"], 2: ["AC-2", "AC-3"]}
+    (root / "SPEC.md").write_text(spec)
+    _, _, tasks = load_plan(write_tests_plan(root))
+    assert [t.id for t in tasks] == ["tests-helpers", "tests-s0", "tests-s1", "tests-s2", "tests-review", "plan"]
+    assert "test_02_" in tasks[3].prompt and "AC-2, AC-3" in tasks[3].prompt and 'prompt = """' in tasks[5].prompt
+    assert all(t.free_tests for t in tasks)
+    (root / "tests").mkdir()
+    assert verify("tests", root, stage=2) == ["no file tests/test_02_<name>.py yet"]
 
 
 def test_verify_spec_names_what_is_missing(tmp_path):

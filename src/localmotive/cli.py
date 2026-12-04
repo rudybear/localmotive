@@ -75,11 +75,12 @@ def _work(a) -> int:
 
 def _plan(a) -> int:
     from pathlib import Path
-    from .planner import write_bootstrap
+    from .planner import write_bootstrap, write_tests_plan
     from .work import run_plan
     project = Path(a.dir).resolve()
-    boot = write_bootstrap(project, Path(a.goal), a.model)
-    code = run_plan(boot)
+    code = run_plan(write_bootstrap(project, Path(a.goal), a.model))
+    if code == 0:
+        code = run_plan(write_tests_plan(project, a.model))
     if code == 0 and a.build:
         code = run_plan(project / "plan.toml")
     return code
@@ -88,7 +89,7 @@ def _plan(a) -> int:
 def _verify(a) -> int:
     from pathlib import Path
     from .planner import verify
-    bad = verify(a.kind, Path(a.dir).resolve(), a.plan, a.replaced)
+    bad = verify(a.kind, Path(a.dir).resolve(), a.plan, a.replaced, a.stage)
     for b in bad:
         print("PROBLEM: " + b)
     print("ok" if not bad else f"{len(bad)} problem(s)")
@@ -150,9 +151,10 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=_plan)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["feasibility", "spec", "tests", "plan"])
+    s.add_argument("kind", choices=["feasibility", "spec", "helpers", "tests", "plan"])
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")
+    s.add_argument("--stage", type=int, help="with `tests`: check one build stage's test file only")
     s.add_argument("--replaced", help="a task id that must have been replaced by smaller tasks")
     s.set_defaults(fn=_verify)
 
