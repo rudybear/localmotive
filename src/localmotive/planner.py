@@ -73,15 +73,33 @@ def probe_environment() -> str:
     return "\n".join(lines) + "\n"
 
 
-_SPEC = """You are the architect. Read GOAL.md (the owner's request, in their own words) and
-.localmotive/environment.md (what this machine has). Write SPEC.md: the specification that later
-sessions, which will not see this conversation, implement and test against.
+_FEASIBILITY = """You are the architect. Read GOAL.md (the owner's request, in their own words) and
+.localmotive/environment.md (what this machine has). Before anything is specified, find out what
+can actually be built here, and write the findings to `.localmotive/feasibility.md`.
 
+- First create `.localmotive/feasibility.md` with the questions you intend to answer (which
+  language and build system, which third-party code and where it comes from, whether the key
+  API or device the goal demands works on this machine). Then answer them one at a time and
+  update the file after each answer, so nothing is lost if the session ends.
+- Answer each question with the smallest experiment that settles it, for example a short program
+  compiled and run against the key library or API. Do the experiments in `.localmotive/scratch/`,
+  not elsewhere. At most 20 commands in total; stop experimenting when the choices are settled.
+- Do not replace a technology the goal requires with an easier one. If the required technology
+  works here, say how you proved it; if something is missing, say what and how to get it into
+  the project without root (source fetched into `third_party/`).
+- The file ends with a section `## Decisions`: language, build system, each dependency with the
+  exact place and version to fetch it from, and how the program can be run and checked with no
+  person and no window. Under 120 lines. Do not write SPEC.md in this session."""
+
+_SPEC = """You are the architect. Read GOAL.md (the owner's request, in their own words),
+.localmotive/environment.md (what this machine has) and .localmotive/feasibility.md (what was
+tried here and decided). Write SPEC.md: the specification that later sessions, which will not see
+this conversation, implement and test against. This session writes; the experiments are done.
+
+- Start by creating SPEC.md with all the required section headings, then fill the sections one
+  edit at a time. Do not run experiments; rely on feasibility.md.
 - Be faithful to GOAL.md. Every requirement stated there is a hard requirement in the spec.
   Do not replace a required technology with an easier one.
-- Choose the language, build system and third-party code. Only choose what works on this machine
-  without root. Before you commit to a choice, prove it with a command: compile and run a
-  ten-line program against the key library or API, and delete the experiment afterwards.
 - Third-party source is fetched into `third_party/` by an idempotent `./setup.sh`; nothing is
   installed system-wide. `./build.sh` builds everything, prints little on success and exits
   non-zero on failure. Specify both scripts' behaviour; do not write them now.
@@ -96,7 +114,7 @@ sessions, which will not see this conversation, implement and test against.
   each naming the build stage it belongs to), `## Build stages` (6 to 14 stages from an empty
   skeleton to the complete program, each adding one slice that can be verified on its own, the
   hardest parts cut finest), `## Out of scope`.
-- At most 400 lines. Write the file in parts of at most 150 lines."""
+- At most 400 lines."""
 
 _SPEC_REVIEW_ASK = """You are reviewing a specification before any code is written. GOAL.md is what the
 owner asked for. List concrete problems in SPEC.md, most serious first, at most 15, numbered:
@@ -109,7 +127,8 @@ _SPEC_REVISE = """Revise SPEC.md. A reviewer has read it against GOAL.md; the no
 point that holds, keep the required section headings, keep it under 400 lines, and keep it
 faithful to GOAL.md. Edit the file in place; do not start over."""
 
-_TESTS = """Write the acceptance tests for SPEC.md. Do not implement the program.
+_TESTS = """Write the acceptance tests for SPEC.md. Do not implement the program. Start writing test
+files early: first the shared helpers, then one test file at a time; do not explore at length.
 
 - Tests are pytest files under `tests/` that drive the built program from outside (subprocess,
   files it reads and writes), whatever language the program is in.
@@ -191,8 +210,9 @@ def write_bootstrap(project: Path, goal: Path, model: str = "localmotive/coder")
         return t
 
     plan = "\n".join([
-        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", "SPEC.md"]\n'
+        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", ".localmotive/feasibility.md", "SPEC.md"]\n'
         'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
+        task("feasibility", "localmotive verify feasibility --dir .", _FEASIBILITY),
         task("spec", "localmotive verify spec --dir .", _SPEC),
         task("spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
              (["GOAL.md", ".localmotive/environment.md", "SPEC.md"], _SPEC_REVIEW_ASK)),
@@ -215,7 +235,16 @@ _SECTIONS = ["## Overview", "## Build", "## Interface", "## Behaviour", "## Acce
 def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | None = None) -> list[str]:
     """Returns the list of problems; empty means the stage's output is acceptable."""
     bad: list[str] = []
-    if kind == "spec":
+    if kind == "feasibility":
+        f = project / ".localmotive" / "feasibility.md"
+        if not f.exists():
+            return [".localmotive/feasibility.md does not exist"]
+        text = f.read_text()
+        if "## Decisions" not in text:
+            bad.append("feasibility.md has no `## Decisions` section yet")
+        if len(text) < 600:
+            bad.append("feasibility.md is too short to record what was tried and decided")
+    elif kind == "spec":
         f = project / "SPEC.md"
         if not f.exists():
             return ["SPEC.md does not exist"]

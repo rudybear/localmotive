@@ -17,9 +17,9 @@ def test_bootstrap_plan_loads_and_has_review_stages(tmp_path):
     boot = write_bootstrap(tmp_path / "proj", goal)
     root, proj, tasks = load_plan(boot)
     assert root == (tmp_path / "proj").resolve() and (root / "GOAL.md").read_text() == "a small tool"
-    assert [t.id for t in tasks] == ["spec", "spec-review", "tests", "tests-review", "plan"]
-    assert tasks[1].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[1].critique["ask"]
-    assert all(t.free_tests for t in tasks) and 'prompt = """' in tasks[4].prompt
+    assert [t.id for t in tasks] == ["feasibility", "spec", "spec-review", "tests", "tests-review", "plan"]
+    assert tasks[2].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[2].critique["ask"]
+    assert all(t.free_tests for t in tasks) and 'prompt = """' in tasks[5].prompt
     assert (root / ".localmotive" / "environment.md").exists()
 
 
