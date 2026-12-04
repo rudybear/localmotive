@@ -94,3 +94,30 @@ def test_code_map_outlines_python_and_skips_test_bodies(tmp_path):
     assert "4: def get(self, key: str, default=None)" in m and "7: def helper(a, *, b: int=2)" in m
     assert "does not parse" in m and "tests/test_core.py (3 lines)" in m and "test_a" not in m
     assert "README.md" in m
+
+
+def test_scratch_commands_outside_the_project_are_not_mined():
+    assert not eligible("uv run python /tmp/stress.py")
+    assert not eligible("python3 ~/try.py")
+    assert eligible("uv run python tools/stress.py")
+
+
+def test_run_kills_what_the_command_left_behind(tmp_path):
+    import os
+    import time
+    from localmotive.proc import run
+    pidfile = tmp_path / "pid"
+    code, out, _ = run(["bash", "-c", f"setsid sleep 300 & echo $! > {pidfile}; echo started"], tmp_path, 20)
+    assert code == 0 and "started" in out
+    pid = int(pidfile.read_text())
+    for _ in range(50):
+        if not os.path.exists(f"/proc/{pid}"):
+            break
+        time.sleep(0.1)
+    assert not os.path.exists(f"/proc/{pid}"), "a detached child outlived the command"
+
+
+def test_run_times_out_a_hanging_command(tmp_path):
+    from localmotive.proc import run
+    code, _, _ = run(["bash", "-c", "sleep 300"], tmp_path, 1)
+    assert code is None

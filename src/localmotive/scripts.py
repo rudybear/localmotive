@@ -20,6 +20,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .proc import run
+
 # Looking around is not a pipeline, and these are too cheap or too varied to be worth a tool.
 _EXPLORE = {"ls", "cat", "cd", "pwd", "echo", "grep", "rg", "find", "head", "tail", "sed", "wc", "mkdir",
             "tree", "which", "file", "stat", "diff", "sleep", "touch", "true", "printf", "awk", "sort"}
@@ -52,6 +54,8 @@ def _first_words(cmd: str) -> list[str]:
 def eligible(cmd: str) -> bool:
     if "\n" in cmd or "<<" in cmd or len(cmd) > 300:
         return False
+    if re.search(r"(^|[\s=])(/tmp/|/var/tmp/|~/|\$HOME/)", cmd):
+        return False        # scratch files outside the project are not part of its workflow
     # Every part of a compound command has to pass on its own.
     for part in re.split(r"&&|\|\||;|\|", cmd):
         words = [w for w in _first_words(part) if "=" not in w or not re.match(r"^\w+=", w)]
@@ -179,18 +183,17 @@ def write_script(project: Path, cand: Candidate, name: str | None = None, descri
     return manifest
 
 
-def validate(project: Path, manifest: dict, timeout_s: float = 600.0) -> tuple[bool, str]:
+def validate(project: Path, manifest: dict, timeout_s: float = 120.0) -> tuple[bool, str]:
     """Replay once. A script is valid if it runs to an ordinary pass or fail, not if it cannot start."""
     if manifest["params"]:
         return True, "takes a parameter; not replayed"
     script = project / ".localmotive" / "scripts" / f"{manifest['name']}.sh"
-    try:
-        r = subprocess.run(["bash", str(script)], cwd=project, capture_output=True, text=True, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    code, out, err = run(["bash", str(script)], project, timeout_s, "8G")
+    if code is None:
         return False, f"timed out after {timeout_s:.0f}s"
-    if r.returncode in (126, 127):
-        return False, f"could not run (exit {r.returncode}): {(r.stderr or r.stdout)[-200:].strip()}"
-    return True, f"exit {r.returncode}"
+    if code in (126, 127):
+        return False, f"could not run (exit {code}): {(err or out)[-200:].strip()}"
+    return True, f"exit {code}"
 
 
 def compile_project(project: Path, min_count: int = 3, do_validate: bool = True) -> list[dict]:
@@ -204,15 +207,22 @@ def compile_project(project: Path, min_count: int = 3, do_validate: bool = True)
                 known[tuple(m["commands"])] = m
             except (ValueError, KeyError):
                 pass
+    rejected_file = sdir / "rejected.json"     # not tried again: a script that hung once will hang again
+    try:
+        rejected = {tuple(c) for c in json.loads(rejected_file.read_text())}
+    except (OSError, ValueError):
+        rejected = set()
     reports = []
     for cand in mine(project, min_count):
-        if tuple(cand.commands) in known:
+        if tuple(cand.commands) in known or tuple(cand.commands) in rejected:
             continue
         m = write_script(project, cand)
         ok, why = validate(project, m) if do_validate else (True, "not validated")
         if not ok:
             for ext in ("sh", "json"):
                 (sdir / f"{m['name']}.{ext}").unlink(missing_ok=True)
+            rejected.add(tuple(cand.commands))
+            rejected_file.write_text(json.dumps(sorted(map(list, rejected))))
         reports.append({"name": m["name"], "commands": cand.commands, "seen": cand.count,
                         "registered": ok, "note": why})
     return reports

@@ -15,7 +15,7 @@ Plan file (TOML):
     check = "uv run pytest -q"     # default check
     attempts = 3
     timeout_s = 1800               # per agent session
-    check_timeout_s = 600
+    check_timeout_s = 300
     map = false                    # true: give every session a generated outline of the project
     memory_max = "8G"              # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
 import time
 import tomllib
@@ -38,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .codemap import build_map
+from .proc import run as _run
 from .scripts import compile_project
 
 _RULES = """Rules for this task:
@@ -73,43 +73,6 @@ def _ext_path() -> str:
         if (parent / "pi" / "index.ts").exists():
             return str(parent / "pi" / "index.ts")
     raise FileNotFoundError("pi extension not found; set LOCALMOTIVE_PI_EXT to pi/index.ts")
-
-
-def _bounded(cmd: list[str], mem: str | None) -> list[str]:
-    """Run under a memory-limited systemd scope when possible: a looping program must not eat the machine."""
-    if mem and shutil.which("systemd-run"):
-        return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", *cmd]
-    return cmd
-
-
-def _run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None,
-         env: dict | None = None) -> tuple[int | None, str, str]:
-    """Run to completion or kill the whole process group. Returns (exit code or None on timeout, out, err)."""
-    p = subprocess.Popen(_bounded(cmd, mem), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL, text=True, start_new_session=True,
-                         env={**os.environ, **env} if env else None)
-    try:
-        out, err = p.communicate(timeout=timeout_s)
-        return p.returncode, out, err
-    except subprocess.TimeoutExpired:
-        return None, *_kill_group(p)
-    except BaseException:
-        _kill_group(p)
-        raise
-
-
-def _kill_group(p: subprocess.Popen) -> tuple[str, str]:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(p.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
-            return p.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            continue
-    return "", ""
 
 
 def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = None) -> tuple[bool, str]:
@@ -185,7 +148,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
             gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
     model = proj.get("model", "localmotive/coder")
     mem = proj.get("memory_max", "8G") or None
-    check_timeout = float(proj.get("check_timeout_s", 600))
+    check_timeout = float(proj.get("check_timeout_s", 300))
     use_map = bool(proj.get("map", False))
     context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
     failed = 0
