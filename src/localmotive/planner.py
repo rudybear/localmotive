@@ -531,7 +531,7 @@ def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
                                _CH_SPEC_STAGE.format(n=n, num=num, ex=ex, stage_line=line, expect="\n".join(
                                    ln.split("=>")[0].rstrip() for ln in by_stage.get(num, [])) or "(none listed)")))
     parts.append(_task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE.replace(
-        "under 600 lines", f"under {ch['spec_lines'] + 800} lines"),
+        "under 600 lines", f"under {ch["spec_lines"] + 1500} lines"),
         (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)))
     path = project / ".localmotive" / f"change{n}s.toml"
     path.write_text("\n".join(parts))
@@ -668,7 +668,7 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if len(text) < 3000:
             bad.append(f"SPEC.md is only {len(text)} characters; it cannot be precise enough")
         ch = _change_state(project)
-        limit = ch["spec_lines"] + 800 if ch else 600
+        limit = ch["spec_lines"] + 1500 if ch else 600
         if text.count("\n") > limit + 50:
             bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is {limit}")
         bad += [f"SPEC.md lacks the section heading `{h}`" for h in _SECTIONS if h not in text]
