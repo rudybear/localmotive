@@ -100,13 +100,16 @@ The extension:
   a deliberately small working context, so pi compacts early instead of letting the context grow;
 - records every tool call and model call to `.localmotive/trace.jsonl`;
 - shortens long tool output and keeps the full text in `.localmotive/out/`;
+- adds `run_check` when started by the task runner: one call that runs the task's check;
 - adds `lm_map` (apply one instruction to many files in parallel, off the main context) and
   `lm_ask` (a second opinion from another role in a fresh context);
 - registers compiled scripts from `.localmotive/scripts/` as tools;
 - tells the model when a reply was cut off at the output limit, so it continues in smaller steps.
 
 Settings: `LOCALMOTIVE_URL`, `LOCALMOTIVE_API_KEY`, `LOCALMOTIVE_CONTEXT` (default 64000),
-`LOCALMOTIVE_MAX_OUTPUT` (default 16384), `LOCALMOTIVE_DIGEST` (default 6000 characters).
+`LOCALMOTIVE_MAX_OUTPUT` (default 16384), `LOCALMOTIVE_DIGEST` (default 6000 characters),
+`LOCALMOTIVE_BASH_TIMEOUT` (default 180 s), `LOCALMOTIVE_MAX_TOOL_CALLS` (default 120),
+`LOCALMOTIVE_GUARDS=0` to turn the guards off.
 
 ## Running a plan
 
@@ -152,11 +155,46 @@ Scripts are built from the recorded commands, not written by a model. Commands t
 move, install, push or redirect output are never compiled. A script that stops working is
 retired automatically and the agent goes back to plain commands.
 
+## Does it work?
+
+Two projects were specified with acceptance tests written up front, then built entirely by a
+mid-size open-weights model on one GPU through `localmotive work`:
+
+| Project | Tasks | Result | Agent time |
+|---|---|---|---|
+| A statically typed language: lexer, parser, type checker, bytecode compiler, stack VM, CLI (about 2,000 lines) | 9 | 134 of 134 acceptance tests pass | 45 min counted, plus about 95 min lost to the failures below |
+| A durable job queue on SQLite: leases, retries, HTTP API, worker, CLI (about 600 lines) | 6 | 39 of 39 pass, every task on the first attempt | 8 min |
+
+The first project is where the guard rails in this repository came from. Each of these
+stopped it at some point, and each now has a fix that is on by default:
+
+- unbounded thinking used the whole reply budget and produced nothing (fix: a thinking budget
+  set in the fleet file);
+- with thinking off, a long session repeated one file read 279 times while its context grew
+  past 140k tokens (fix: repeated-call detector, tool and context budgets, handoff note);
+- a task that was too large (compiler and VM at once) never converged in three attempts; split
+  into three smaller tasks, each passed first time;
+- a half-written program looped and took 88 GB of memory (fix: memory-limited scopes and time
+  limits on every shell command).
+
+What did not help: the generated project outline (`map = true`) made no measurable difference
+in one with/without comparison, so it is off by default. The script compiler saved little
+here, because test output was already short; the token cost of these runs was dominated by
+re-sending the conversation on every turn (96% of prompt tokens were cache hits), so fewer
+turns and shorter sessions matter more than shorter tool output.
+
 ## Things local models need that this handles
 
 - **Runaway thinking.** Some models can spend a whole reply budget on reasoning and answer
   nothing. `extra_body` and `role_body` in the fleet file set request fields per host or per
-  role, for example `chat_template_kwargs = { enable_thinking = false }`.
+  role, for example `thinking_budget_tokens = 1200` on llama.cpp, or
+  `chat_template_kwargs = { enable_thinking = false }`.
+- **Loops and bloated sessions.** The extension refuses a call repeated a third time with no
+  file change in between, and when a session passes its tool or context budget it asks the
+  model for a short handoff note and ends; the runner gives the note to the next fresh session.
+- **Runaway programs.** Shell commands get a default time limit, and the runner puts each agent
+  session and each check in a memory-limited systemd scope where only the offending command is
+  killed.
 - **Shared servers.** `yield_external = true` on a llama.cpp host makes the gateway wait while
   other clients are using that server, instead of slowing them down.
 - **Overlapping requests.** `max_inflight` queues extra requests at the gateway.
@@ -170,10 +208,10 @@ retired automatically and the agent goes back to plain commands.
 | Fan-out endpoint | done |
 | Integration against real hosts | llama.cpp done; vLLM, SGLang, MLX untested |
 | pi extension: role models, recorder, digests, fan-out, second opinion | done |
-| Task runner with checked tasks | done |
+| Task runner with checked tasks, guard rails, handoff notes | done |
 | Script compiler | done (sequences and one-parameter templates) |
 | Classifier decider (small routing model) | not started |
-| Evaluation: tokens and wall-clock per solved task | not started |
+| Evaluation: tokens and wall-clock per solved task | two projects run by hand; no repeatable harness yet |
 | Learned decider trained on the decision log | not started |
 
 ## Limits to know about

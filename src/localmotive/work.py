@@ -16,7 +16,7 @@ Plan file (TOML):
     attempts = 3
     timeout_s = 1800               # per agent session
     check_timeout_s = 600
-    map = true                     # give every session a generated outline of the project
+    map = false                    # true: give every session a generated outline of the project
     memory_max = "8G"              # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
 
@@ -186,7 +186,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
     model = proj.get("model", "localmotive/coder")
     mem = proj.get("memory_max", "8G") or None
     check_timeout = float(proj.get("check_timeout_s", 600))
-    use_map = bool(proj.get("map", True))
+    use_map = bool(proj.get("map", False))
     context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
     failed = 0
     for task in tasks:

@@ -292,3 +292,15 @@ async def test_yields_to_other_clients_of_a_llamacpp_host(rig):
         t0 = time.monotonic()                    # host free: no waiting
         await c.post(url + "/v1/chat/completions", json=msg("hi again", n=16))
         assert time.monotonic() - t0 < 0.3
+
+
+async def test_expected_reply_length_is_learned(rig):
+    rig.add("pc", gen_tps=100.0)
+    url, gw = rig.gateway()
+    body = {"model": "worker", "messages": [{"role": "user", "content": "hi"}]}     # no max_tokens
+    assert gw.expected_out(body) == gw.fleet.settings.default_expected_output
+    async with httpx.AsyncClient(timeout=60) as c:
+        for i in range(6):
+            await c.post(url + "/v1/chat/completions", json={**body, "messages": [{"role": "user", "content": f"q{i}"}]})
+    assert gw.expected_out(body) == 100                       # the simulator answers with 100 tokens
+    assert gw.expected_out({**body, "max_tokens": 40}) == 40

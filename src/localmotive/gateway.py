@@ -26,6 +26,7 @@ class Ctx:
     chain: Chain
     row: int
     t0: float
+    decision_target: str = "auto"
 
     @property
     def host(self) -> str:
@@ -40,6 +41,7 @@ class Gateway:
         self.index = PrefixIndex({n: h.slots for n, h in fleet.hosts.items()})
         self.log = DecisionLog(db_path or fleet.settings.db_path)
         self.cpt = fleet.settings.chars_per_token
+        self._out_seen: dict[str, tuple[int, float]] = {}    # route -> (samples, mean reply tokens)
         self.client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(fleet.settings.request_timeout_s, connect=5.0))
 
@@ -58,9 +60,15 @@ class Gateway:
         return "auto"   # unknown names fall back to automatic routing, as most clients hard-code one
 
     def expected_out(self, body: dict) -> int:
+        """Likely reply length: what this route has actually been producing, capped by the request."""
         cap = body.get("max_tokens") or body.get("max_completion_tokens")
-        d = self.fleet.settings.default_expected_output
-        return int(min(cap, d)) if cap else d
+        n, mean = self._out_seen.get(self.resolve_target(body), (0, 0.0))
+        d = mean if n >= 5 else self.fleet.settings.default_expected_output
+        return max(1, int(min(cap, d)) if cap else int(d))
+
+    def _learn_out(self, target: str, completion: int) -> None:
+        n, mean = self._out_seen.get(target, (0, 0.0))
+        self._out_seen[target] = (n + 1, completion if n == 0 else 0.8 * mean + 0.2 * completion)
 
     async def _start(self, body: dict, exclude: set[str]) -> Ctx:
         chain = build_chain(body, self.cpt)
@@ -84,7 +92,7 @@ class Gateway:
                             expected_out=req.expected_out,
                             estimates=[e.as_dict() for e in decision.estimates],
                             predicted_s=est.latency_s, streams=est.streams)
-        return Ctx(st, flight, decision, est, chain, row, time.monotonic())
+        return Ctx(st, flight, decision, est, chain, row, time.monotonic(), req.target)
 
     async def external_busy(self, st: HostState) -> int:
         """Slots on a llama.cpp host that are busy with requests which did not come through us."""
@@ -154,6 +162,8 @@ class Gateway:
         elif ttft and prompt and (prompt - (cached or 0)) >= 256:
             prompt_tps = (prompt - (cached or 0)) / ttft
 
+        if status == "ok" and completion:
+            self._learn_out(ctx.decision_target, completion)
         if status == "ok":
             self.router.observe(ctx.host, depth=prompt or ctx.chain.total_tokens, streams=ctx.est.streams,
                                 gen_tps=gen_tps, prompt_tps=prompt_tps)
