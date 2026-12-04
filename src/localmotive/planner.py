@@ -93,8 +93,13 @@ imply by convention even though the request does not spell it out: for a named f
 parts of the format such a program must honour; for a named technique, all of its standard
 components and the inputs it needs; what any user of such a program takes for granted.
 
-- Do not consider how hard anything is, what this machine has, or what the existing program or
-  its specification leaves out. That comes later.
+- Read the request as addressed to a complete program of its kind, not to the present state of
+  this one. Whatever the named technique consumes in real-world files is expected: for a material
+  model, every map and factor the format defines for it and the vertex data it needs; for a
+  lighting method, its inputs and all of its terms.
+- Do not open SPEC.md, the source or any other file. Do not consider how hard anything is, what
+  this machine has, or what an existing program or its specification leaves out; that comes later.
+  The list says what is wanted, never what is left out.
 - Format: one line each, `- E-1 — text`, between 12 and 40 lines, most important first, each
   concrete enough that one could check whether a program has it. Nothing else in the file.
 - This session only writes that file."""
@@ -103,7 +108,8 @@ _EXPECT_ASK = """The owner's request is {where}. The other file lists what an ex
 that fulfils the request. List what is missing from the list, at most 15 points, numbered: standard
 components of the techniques the request names, parts of the formats it names, inputs real-world
 files of that kind carry, things any user would take for granted. Also name entries that are weaker
-than what the owner's words mean. Do not comment on difficulty."""
+than what the owner's words mean, and entries that exclude, postpone or make optional something
+the words imply. Do not comment on difficulty."""
 
 _EXPECT_REVISE = """Revise `{file}`. A reviewer compared it with the owner's request; the notes are below. Add
 each point that holds as a new `- E-n — text` line and strengthen entries the reviewer found
@@ -123,10 +129,12 @@ def _expect_file(project: Path) -> str:
 
 
 def _expect_tasks(prefix: str, file: str, where: str) -> list[str]:
+    only_goal = '[[task]]\ncontext = ["GOAL.md"]\n'
     return [_task(prefix + "expectations", "localmotive verify expectations --dir .",
-                  _EXPECT.format(file=file, where=where)),
+                  _EXPECT.format(file=file, where=where)).replace("[[task]]\n", only_goal, 1),
             _task(prefix + "expectations-review", "localmotive verify expectations --dir .",
-                  _EXPECT_REVISE.format(file=file), (["GOAL.md", file], _EXPECT_ASK.format(where=where)))]
+                  _EXPECT_REVISE.format(file=file), (["GOAL.md", file], _EXPECT_ASK.format(where=where))
+                  ).replace("[[task]]\n", only_goal, 1)]
 
 
 _FEASIBILITY = """You are the architect. Read GOAL.md (the owner's request, in their own words) and
@@ -523,6 +531,11 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         n = len(re.findall(r"^- E-\d+ — ", f.read_text(), re.M))
         if not 12 <= n <= 45:
             bad.append(f"{n} lines written as `- E-1 — text`; expected 12 to 45")
+        neg = [ln.split(" ")[1] for ln in f.read_text().splitlines() if re.match(r"- E-\d+ ", ln) and re.search(
+            r"out of scope|stays? out|remains? out|not (?:required|supported|needed)|per the spec|optional", ln, re.I)]
+        if neg:
+            bad.append("an expectation says what is wanted, never what is left out, optional or as the existing "
+                       "spec has it; rewrite these as plain requirements: " + ", ".join(neg))
     elif kind == "change-feasibility":
         ch = _change_state(project)
         f = project / ".localmotive" / "feasibility.md"

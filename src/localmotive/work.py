@@ -80,6 +80,7 @@ class Task:
     timeout_s: float
     critique: dict | None = None      # {files: [...], ask: "..."}: a second model reads them first
     free_tests: bool = False          # this task may change tests (planning and test repair)
+    context: list | None = None       # files attached to this task instead of the project's list
 
 
 def _ext_path() -> str:
@@ -152,7 +153,7 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
             raise ValueError(f"task {t.get('id')}: no check command (set one on the task or the project)")
         tasks.append(Task(str(t["id"]), t["prompt"].strip(), check, int(t.get("attempts", proj.get("attempts", 3))),
                           float(t.get("timeout_s", proj.get("timeout_s", 1800))), t.get("critique"),
-                          bool(t.get("free_tests", False))))
+                          bool(t.get("free_tests", False)), t.get("context")))
     if len({t.id for t in tasks}) != len(tasks):
         raise ValueError("task ids must be unique")
     return root, proj, tasks
@@ -246,8 +247,9 @@ class _Run:
     def session(self, task: Task, prompt: str, cwd: Path | None = None, model: str | None = None,
                 cancel: threading.Event | None = None) -> None:
         cwd = cwd or self.root
-        attach = [f"@{c}" for c in self.proj.get("context", []) if (cwd / c).exists()]
-        if (cwd / ".localmotive" / "notes.md").exists():
+        own = task.context is not None
+        attach = [f"@{c}" for c in (task.context if own else self.proj.get("context", [])) if (cwd / c).exists()]
+        if (cwd / ".localmotive" / "notes.md").exists() and not own:
             attach.append("@.localmotive/notes.md")
         if self.proj.get("map", False):
             (cwd / ".localmotive" / "MAP.md").write_text(build_map(cwd) + "\n")
