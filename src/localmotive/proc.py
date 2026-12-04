@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 _n = itertools.count()
@@ -23,8 +25,8 @@ def _bounded(cmd: list[str], mem: str | None, unit: str) -> list[str]:
 
 
 def run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None = None,
-        env: dict | None = None) -> tuple[int | None, str, str]:
-    """Run to completion or kill it. Returns (exit code, or None on timeout; stdout; stderr).
+        env: dict | None = None, cancel: threading.Event | None = None) -> tuple[int | None, str, str]:
+    """Run to completion or kill it. Returns (exit code, or None on timeout or cancel; stdout; stderr).
 
     Whatever the command left running (background jobs, detached children) is killed too.
     Output goes through files, not pipes: a leftover child holding a pipe open would
@@ -35,10 +37,14 @@ def run(cmd: list[str], cwd: Path, timeout_s: float, mem: str | None = None,
         p = subprocess.Popen(_bounded(cmd, mem, unit) if unit else cmd, cwd=cwd, stdout=fo, stderr=fe,
                              stdin=subprocess.DEVNULL, start_new_session=True,
                              env={**os.environ, **env} if env else None)
+        code: int | None = None
+        deadline = time.monotonic() + timeout_s
         try:
-            code: int | None = p.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            code = None
+            while code is None and time.monotonic() < deadline and not (cancel and cancel.is_set()):
+                try:
+                    code = p.wait(timeout=min(1.0, max(0.05, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             _kill(p, unit)
         fo.seek(0)

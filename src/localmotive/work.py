@@ -19,6 +19,8 @@ Plan file (TOML):
     map = false                    # true: give every session a generated outline of the project
     memory_max = "8G"              # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
+    racers = ["localmotive/alt1"]  # other models that attempt each task at the same time on a copy;
+                                   # the first passing check wins (default: $LOCALMOTIVE_RACERS)
 
     [[task]]
     id = "lexer"
@@ -27,12 +29,14 @@ Plan file (TOML):
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
@@ -206,25 +210,78 @@ class _Run:
         self.model = self.proj.get("model", "localmotive/coder")
         self.mem = self.proj.get("memory_max", "8G") or None
         self.check_timeout = float(self.proj.get("check_timeout_s", 300))
+        self.last_winner = self.model
 
     def rows(self) -> list[dict]:
         return [json.loads(x) for x in self.journal.read_text().splitlines()] if self.journal.exists() else []
 
-    def check(self, task: Task) -> tuple[bool, str]:
-        return _run_check(task.check, self.root, self.check_timeout, self.mem)
+    def check(self, task: Task, cwd: Path | None = None) -> tuple[bool, str]:
+        return _run_check(task.check, cwd or self.root, self.check_timeout, self.mem)
 
-    def session(self, task: Task, prompt: str) -> None:
-        attach = [f"@{c}" for c in self.proj.get("context", []) if (self.root / c).exists()]
+    def session(self, task: Task, prompt: str, cwd: Path | None = None, model: str | None = None,
+                cancel: threading.Event | None = None) -> None:
+        cwd = cwd or self.root
+        attach = [f"@{c}" for c in self.proj.get("context", []) if (cwd / c).exists()]
         if self.proj.get("map", False):
-            (self.state / "MAP.md").write_text(build_map(self.root) + "\n")
+            (cwd / ".localmotive" / "MAP.md").write_text(build_map(cwd) + "\n")
             attach.append("@.localmotive/MAP.md")
-        code, pout, perr = _run([self.pi, "-e", _ext_path(), "--model", self.model, "--no-session", "-nc",
-                                 "-p", *attach, prompt], self.root, task.timeout_s, self.mem,
+        code, pout, perr = _run([self.pi, "-e", _ext_path(), "--model", model or self.model, "--no-session", "-nc",
+                                 "-p", *attach, prompt], cwd, task.timeout_s, self.mem,
                                 env={**_env(), "LOCALMOTIVE_CHECK": task.check,
-                                     "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.check_timeout))})
-        (self.state / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
-        if code is None:
-            self.log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s")
+                                     "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.check_timeout))}, cancel=cancel)
+        (cwd / ".localmotive").mkdir(exist_ok=True)
+        (cwd / ".localmotive" / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
+        if code is None and not (cancel and cancel.is_set()):
+            self.log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s ({model or self.model})")
+
+    # --- racing: the same attempt on several models at once, first passing check wins ----
+    def racers(self, task: Task) -> list[str]:
+        if task.free_tests:
+            return []
+        names = self.proj.get("racers")
+        if names is None:
+            names = [x for x in os.environ.get("LOCALMOTIVE_RACERS", "").split(",") if x.strip()]
+        return [n.strip() for n in names] if shutil.which("rsync") else []
+
+    def race(self, task: Task, prompt: str, others: list[str]) -> tuple[bool, str]:
+        """Main model works in the project; each other model works on a copy. Returns the project's check."""
+        skip = [f"--exclude={x}" for x in (".git", ".localmotive/race", *self.proj.get(
+            "race_exclude", ["build", ".venv", "target", "__pycache__"]))]
+        lanes = [(self.model, self.root)]
+        for n, model in enumerate(others, 1):
+            lane = self.state / "race" / str(n)
+            lane.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["rsync", "-a", "--delete", *skip, f"{self.root}/", f"{lane}/"], check=False)
+            lanes.append((model, lane))
+        stop = threading.Event()
+
+        def lap(model: str, cwd: Path) -> tuple[bool, str]:
+            self.session(task, prompt, cwd, model, stop)
+            return (False, "") if stop.is_set() else self.check(task, cwd)
+
+        main_out, winner = "", None
+        with concurrent.futures.ThreadPoolExecutor(len(lanes)) as pool:
+            futures = {pool.submit(lap, m, d): (m, d) for m, d in lanes}
+            for fut in concurrent.futures.as_completed(futures):
+                model, cwd = futures[fut]
+                try:
+                    ok, out = fut.result()
+                except Exception as e:      # one lane failing must not lose the others
+                    ok, out = False, f"{type(e).__name__}: {e}"
+                if cwd == self.root:
+                    main_out = out
+                if ok and winner is None:
+                    winner = (model, cwd)
+                    stop.set()
+        if winner is None:
+            return False, main_out
+        model, cwd = winner
+        if cwd != self.root:
+            subprocess.run(["rsync", "-a", "--delete", "--exclude=.localmotive", *skip, f"{cwd}/", f"{self.root}/"],
+                           check=False)
+        self.log(f"[{task.id}] first to pass: {model}")
+        self.last_winner = model
+        return self.check(task)
 
     def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
         """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
@@ -257,9 +314,14 @@ class _Run:
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
                            f"Find the cause and fix it.")
-            self.log(f"[{task.id}] attempt {attempt}/{task.attempts}")
-            self.session(task, prompt)
-            ok, out = self.check(task)
+            others = self.racers(task)
+            self.log(f"[{task.id}] attempt {attempt}/{task.attempts}"
+                     + (f" (racing {self.model} against {', '.join(others)})" if others else ""))
+            if others:
+                ok, out = self.race(task, prompt, others)
+            else:
+                self.session(task, prompt)
+                ok, out = self.check(task)
             if ok:
                 break
             self.log(f"[{task.id}] check failed")
@@ -334,6 +396,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
             continue
         _, offset = _tokens_since(root, 0)
         t0 = time.monotonic()
+        run.last_winner = run.model
         ok, out, attempt = run.attempt_task(task)
         how = ""
         if not ok and recover and not task.free_tests:
@@ -353,7 +416,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
                 continue
         usage, _ = _tokens_since(root, offset)
         row = {"task": task.id, "ok": ok, "attempts": attempt, "seconds": round(time.monotonic() - t0, 1),
-               "ts": int(time.time()), **usage}
+               "ts": int(time.time()), "model": run.last_winner, **usage}
         with run.journal.open("a") as f:
             f.write(json.dumps(row) + "\n")
         log(f"[{task.id}] {'done' if ok else 'FAILED'}{how} in {row['seconds']}s, {attempt} attempt(s), "
@@ -363,7 +426,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
             return 1
         _git(root, "add", "-A")
         _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost",
-             "commit", "-q", "-m", f"{task.id}: done by {run.model} in {attempt} attempt(s){how}")
+             "commit", "-q", "-m", f"{task.id}: done by {run.last_winner} in {attempt} attempt(s){how}")
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")

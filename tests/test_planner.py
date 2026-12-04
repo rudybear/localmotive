@@ -94,3 +94,36 @@ def test_failed_task_is_split_and_the_plan_continues(tmp_path, monkeypatch):
     assert all((proj / f).exists() for f in ("one.txt", "two.txt", "three.txt"))
     assert any("split into smaller tasks: a-1, a-2" in x for x in lines), lines
     assert [t.id for t in load_plan(proj / "plan.toml")[2]] == ["a-1", "a-2", "b"]
+
+
+_RACE_AGENT = r'''#!/usr/bin/env python3
+"""The main model never finishes; the other one does the task on its copy."""
+import pathlib, sys, time
+model = sys.argv[sys.argv.index("--model") + 1]
+if model == "slow":
+    pathlib.Path("junk.txt").write_text("half done")
+    time.sleep(60)
+else:
+    pathlib.Path("one.txt").write_text("1")
+    pathlib.Path("two.txt").write_text("2")
+'''
+
+
+def test_race_takes_the_first_passing_copy_and_stops_the_rest(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("LOCALMOTIVE_PI_EXT", "unused")
+    agent = tmp_path / "agent"
+    agent.write_text(_RACE_AGENT)
+    agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    plan = _PLAN.split("[[task]]")
+    (proj / "plan.toml").write_text(plan[0].replace("attempts = 1", 'attempts = 1\nmodel = "slow"\n'
+                                    'racers = ["fast"]\nscript_min_count = 99\nrecover = false')
+                                    + "[[task]]" + plan[1])
+    lines = []
+    t0 = time.monotonic()
+    assert run_plan(proj / "plan.toml", pi_bin=str(agent), log=lines.append) == 0, "\n".join(lines)
+    assert time.monotonic() - t0 < 30, "the slow lane was not stopped"
+    assert (proj / "one.txt").exists() and not (proj / "junk.txt").exists()     # winner's tree replaced the loser's
+    assert any("first to pass: fast" in x for x in lines), lines
