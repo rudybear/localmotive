@@ -795,6 +795,9 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             for ref in re.findall(r"tests/[\w./-]+\.py", t.check):
                 if not (project / ref).exists():
                     bad.append(f"task {t.id}: check names {ref}, which does not exist")
+            if "pytest" not in t.check and any((project / "tests").glob("test_*.py")):
+                bad.append(f"task {t.id}: the check runs no tests, so the task can be reported done with nothing "
+                           "built; make it run the test file (or `-k` selection) that this task must turn green")
             if len(t.prompt) < 80:
                 bad.append(f"task {t.id}: the prompt is too short to stand on its own")
         runs_all = bool(tasks) and re.search(r"pytest(?!.*tests/test_)", tasks[-1].check) is not None
