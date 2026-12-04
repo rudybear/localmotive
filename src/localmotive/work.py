@@ -277,19 +277,36 @@ class _Run:
             return (False, "") if stop.is_set() else self.check(task, cwd)
 
         main_out, winner = "", None
+        t0 = time.monotonic()
+        deadline = None                 # set when the main lane has failed: stragglers get a bounded grace
         with concurrent.futures.ThreadPoolExecutor(len(lanes)) as pool:
             futures = {pool.submit(lap, m, d): (m, d) for m, d in lanes}
-            for fut in concurrent.futures.as_completed(futures):
-                model, cwd = futures[fut]
-                try:
-                    ok, out = fut.result()
-                except Exception as e:      # one lane failing must not lose the others
-                    ok, out = False, f"{type(e).__name__}: {e}"
-                if cwd == self.root:
-                    main_out = out
-                if ok and winner is None:
-                    winner = (model, cwd)
+            pending = set(futures)
+            while pending:
+                wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+                finished, pending = concurrent.futures.wait(pending, timeout=wait,
+                                                            return_when=concurrent.futures.FIRST_COMPLETED)
+                if not finished:        # grace used up
+                    self.log(f"[{task.id}] not waiting for {len(pending)} slower lane(s)")
                     stop.set()
+                    break
+                for fut in finished:
+                    model, cwd = futures[fut]
+                    try:
+                        ok, out = fut.result()
+                    except Exception as e:      # one lane failing must not lose the others
+                        ok, out = False, f"{type(e).__name__}: {e}"
+                    if cwd == self.root:
+                        main_out = out
+                        if not ok:
+                            took = time.monotonic() - t0
+                            grace = float(self.proj.get("race_grace_s", max(180.0, took)))
+                            deadline = time.monotonic() + grace
+                    if ok and winner is None:
+                        winner = (model, cwd)
+                        stop.set()
+                if winner:
+                    break
         if winner is None:
             return False, main_out
         model, cwd = winner

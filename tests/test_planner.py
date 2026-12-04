@@ -138,3 +138,22 @@ def test_race_takes_the_first_passing_copy_and_stops_the_rest(tmp_path, monkeypa
     assert time.monotonic() - t0 < 30, "the slow lane was not stopped"
     assert (proj / "one.txt").exists() and not (proj / "junk.txt").exists()     # winner's tree replaced the loser's
     assert any("first to pass: fast" in x for x in lines), lines
+
+
+def test_race_does_not_wait_forever_for_slow_lanes(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("LOCALMOTIVE_PI_EXT", "unused")
+    agent = tmp_path / "agent"
+    agent.write_text(_RACE_AGENT.replace('model == "slow"', 'model == "fast"').replace(
+        'pathlib.Path("one.txt").write_text("1")\n    pathlib.Path("two.txt").write_text("2")', 'pass'))
+    agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    plan = _PLAN.split("[[task]]")
+    (proj / "plan.toml").write_text(plan[0].replace("attempts = 1", 'attempts = 1\nmodel = "main"\n'
+                                    'racers = ["fast"]\nrace_grace_s = 2\nscript_min_count = 99\nrecover = false')
+                                    + "[[task]]" + plan[1])
+    lines = []
+    t0 = time.monotonic()
+    assert run_plan(proj / "plan.toml", pi_bin=str(agent), log=lines.append) == 1     # nobody did the task
+    assert time.monotonic() - t0 < 30 and any("not waiting for 1 slower lane" in x for x in lines), lines
