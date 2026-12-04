@@ -6,6 +6,8 @@
  *  - shortens long tool output, keeping the full text on disk
  *  - lm_map: summarise or extract from many files in parallel, off the main context
  *  - lm_ask: hand a self-contained question to another role in a fresh context
+ *  - guard rails: time limit on shell commands, repeated-call detector, tool and context budget
+ *    with a written handoff note for the next session
  *  - registers compiled scripts from .localmotive/scripts/ as single tools
  *
  * Environment:
@@ -13,6 +15,8 @@
  *   LOCALMOTIVE_API_KEY   gateway key, if it has one
  *   LOCALMOTIVE_CONTEXT   working context pi should assume (default 64000 tokens)
  *   LOCALMOTIVE_BASH_TIMEOUT  default time limit for shell commands, in seconds (default 180; 0 = none)
+ *   LOCALMOTIVE_MAX_TOOL_CALLS  tool calls per session before a handoff is requested (default 120)
+ *   LOCALMOTIVE_GUARDS    set to 0 to turn off the loop, budget and context guards
  *   LOCALMOTIVE_DIGEST    longest tool output passed to the model, in characters (default 6000; 0 = off)
  */
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -26,6 +30,8 @@ const KEY = process.env.LOCALMOTIVE_API_KEY ?? "";
 const WORK_CONTEXT = Number(process.env.LOCALMOTIVE_CONTEXT ?? 64000);
 const DIGEST = Number(process.env.LOCALMOTIVE_DIGEST ?? 6000);
 const BASH_TIMEOUT = Number(process.env.LOCALMOTIVE_BASH_TIMEOUT ?? 180); // seconds; 0 = no default
+const MAX_TOOL_CALLS = Number(process.env.LOCALMOTIVE_MAX_TOOL_CALLS ?? 120);
+const GUARDS = process.env.LOCALMOTIVE_GUARDS !== "0"; // loop, budget and context guards
 const FILE_LIMIT = 60_000; // characters of one file sent to lm_map / lm_ask
 
 const headers = (): Record<string, string> => ({
@@ -152,10 +158,71 @@ export default async function (pi: ExtensionAPI) {
     }
   });
 
-  // ---- guard rails for shell commands ---------------------------------------------------------
-  // Half-written programs loop forever. Give every command a time limit unless the model set one.
-  pi.on("tool_call", async (e: any) => {
+  // ---- guard rails ------------------------------------------------------------------------------
+  // Three things go wrong in long local-model sessions: programs that never end, the same call
+  // repeated without anything changing, and a context that grows until the model loses the plot.
+  // The cure for the last two is the same: stop, leave a note, and let a fresh session continue.
+  const seen = new Map<string, number>(); // identical calls since the last change to any file
+  let toolCalls = 0;
+  let blocked = 0;
+  let handoff = 0; // 0 = working; otherwise the tool-call count at which the handoff was requested
+  const HANDOFF_FILE = ".localmotive/handoff.md";
+  const changesFiles = (name: string, input: any) =>
+    name === "edit" || name === "write" ||
+    (name === "bash" && /(^|[\s;&|])(sed\s+-i|tee|mv|cp|rm|git|patch|mkdir|touch)\b|>/.test(String(input?.command ?? "")));
+
+  const askForHandoff = (why: string) => {
+    if (handoff) return;
+    handoff = toolCalls || 1;
+    try {
+      pi.sendUserMessage(
+        `Stop working on the task now: ${why}. A fresh session will continue from your files. ` +
+          `Write a note for it to ${HANDOFF_FILE} (at most 30 lines): what is finished, what still fails and ` +
+          `what you believe the cause is, what you tried that did not work, and the next step to take. ` +
+          `Then reply with one line and stop.`,
+        { deliverAs: "steer" },
+      );
+    } catch {
+      /* not streaming: the session is ending anyway */
+    }
+  };
+
+  pi.on("tool_call", async (e: any, ctx) => {
+    toolCalls++;
     if (e.toolName === "bash" && BASH_TIMEOUT > 0 && !e.input.timeout) e.input.timeout = BASH_TIMEOUT;
+    if (!GUARDS) return;
+    if (handoff && toolCalls - handoff > 6) {
+      ctx.abort();
+      return { block: true, reason: "This session is over. Stop." };
+    }
+    if (handoff) return; // let it write the note
+    if (toolCalls > MAX_TOOL_CALLS) {
+      askForHandoff(`this session has used its budget of ${MAX_TOOL_CALLS} tool calls`);
+      return;
+    }
+    if (changesFiles(e.toolName, e.input)) {
+      seen.clear();
+      return;
+    }
+    const sig = e.toolName + JSON.stringify(e.input);
+    const n = (seen.get(sig) ?? 0) + 1;
+    seen.set(sig, n);
+    if (n > 2) {
+      blocked++;
+      if (blocked >= 6) askForHandoff("you keep repeating calls that cannot give a new result");
+      return {
+        block: true,
+        reason:
+          `You have already made this exact call ${n - 1} times since the last file change, with the same result. ` +
+          `It was not run again. Use the result you have: change the code, or look somewhere you have not looked.`,
+      };
+    }
+  });
+
+  pi.on("turn_end", async (_e: any, ctx) => {
+    if (!GUARDS || handoff) return;
+    const used = ctx.getContextUsage()?.tokens ?? 0;
+    if (used > WORK_CONTEXT * 0.85) askForHandoff(`the conversation has grown to ${used} tokens`);
   });
 
   // ---- output digests ----------------------------------------------------------------------

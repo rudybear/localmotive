@@ -41,6 +41,8 @@ from .scripts import compile_project
 _RULES = """Rules for this task:
 - Work only inside the current directory. Read the files you need before changing them.
 - Do exactly this task; do not start later tasks or rewrite unrelated files.
+- Work in small steps: write a little, run it, fix it, then go on. When something fails, read the
+  error and the code it points to before changing anything, and change one thing at a time.
 - Do not change, delete or skip existing tests to make them pass. Fix the code.
 - Keep each file you write under about 250 lines per write: create a long file with its first part,
   then add the rest with further edits. One very long reply can be cut off and lose the work.
@@ -193,6 +195,12 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
             prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + _RULES.format(check=task.check)
             if proj.get("rules"):
                 prompt += "\n" + proj["rules"].strip()
+            note = state_dir / "handoff.md"
+            if attempt == 1 and not leftover:
+                note.unlink(missing_ok=True)
+            if note.exists():
+                prompt += ("\n\nNote left by the previous session on this task (it may be wrong; verify before "
+                           f"relying on it):\n```\n{note.read_text()[-3000:]}\n```")
             if attempt > 1 or leftover:
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
