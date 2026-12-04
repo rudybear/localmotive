@@ -87,6 +87,48 @@ def probe_environment() -> str:
     return "\n".join(lines) + "\n"
 
 
+_EXPECT = """The owner's request is {where}. Before anything is designed, write `{file}`: the list of
+what someone who knows this field well expects when they read that request. Include what the words
+imply by convention even though the request does not spell it out: for a named file format, the
+parts of the format such a program must honour; for a named technique, all of its standard
+components and the inputs it needs; what any user of such a program takes for granted.
+
+- Do not consider how hard anything is, what this machine has, or what the existing program or
+  its specification leaves out. That comes later.
+- Format: one line each, `- E-1 — text`, between 12 and 40 lines, most important first, each
+  concrete enough that one could check whether a program has it. Nothing else in the file.
+- This session only writes that file."""
+
+_EXPECT_ASK = """The owner's request is {where}. The other file lists what an expert expects of a program
+that fulfils the request. List what is missing from the list, at most 15 points, numbered: standard
+components of the techniques the request names, parts of the formats it names, inputs real-world
+files of that kind carry, things any user would take for granted. Also name entries that are weaker
+than what the owner's words mean. Do not comment on difficulty."""
+
+_EXPECT_REVISE = """Revise `{file}`. A reviewer compared it with the owner's request; the notes are below. Add
+each point that holds as a new `- E-n — text` line and strengthen entries the reviewer found
+weakened. Keep the format; at most 45 lines."""
+
+_EXPECT_SPEC = """
+- `{file}` lists what the owner expects. Every entry must be specified and have acceptance
+  criteria. When the spec is written, append to each line of that file the criteria that check
+  it, as ` => AC-12, AC-13`. Only an entry that cannot work on this machine at all may get
+  ` => excluded: reason` instead; difficulty, size, and anything an earlier `## Out of scope`
+  list says are not reasons, and at most one entry in five may be excluded."""
+
+
+def _expect_file(project: Path) -> str:
+    ch = _change_state(project)
+    return f".localmotive/expectations-c{ch['n']}.md" if ch else ".localmotive/expectations.md"
+
+
+def _expect_tasks(prefix: str, file: str, where: str) -> list[str]:
+    return [_task(prefix + "expectations", "localmotive verify expectations --dir .",
+                  _EXPECT.format(file=file, where=where)),
+            _task(prefix + "expectations-review", "localmotive verify expectations --dir .",
+                  _EXPECT_REVISE.format(file=file), (["GOAL.md", file], _EXPECT_ASK.format(where=where)))]
+
+
 _FEASIBILITY = """You are the architect. Read GOAL.md (the owner's request, in their own words) and
 .localmotive/environment.md (what this machine has). Before anything is specified, find out what
 can actually be built here, and write the findings to `.localmotive/feasibility.md`.
@@ -149,6 +191,10 @@ requirements of the goal that are missing or weakened; behaviour left so open th
 be written from the text; statements no script could check; choices unlikely to work on the machine
 described in environment.md; contradictions; build stages that are too large for one working
 session of a few hundred lines. Quote the passage each point is about. Do not rewrite the spec."""
+
+_REVIEW_EXPECT = """ The expectations file lists what the owner expects, each entry followed by the
+criteria said to check it: also report entries that the spec weakens, whose named criteria do not
+really check them, or that are excluded for a reason other than impossibility on this machine."""
 
 _SPEC_REVISE = """Revise SPEC.md. A reviewer has read it against GOAL.md; the notes are below. Fix every
 point that holds, keep the required section headings, keep it under 600 lines, and keep it
@@ -251,13 +297,16 @@ def write_bootstrap(project: Path, goal: Path, model: str = "localmotive/coder")
             t += f"[task.critique]\nfiles = [{files}]\nask = \'\'\'\n{critique[1]}\n\'\'\'\n"
         return t
 
+    ex = ".localmotive/expectations.md"
     plan = "\n".join([
-        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", ".localmotive/feasibility.md", "SPEC.md"]\n'
+        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", "{ex}", ".localmotive/feasibility.md", "SPEC.md"]\n'
         'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
-        task("feasibility", "localmotive verify feasibility --dir .", _FEASIBILITY),
-        task("spec", "localmotive verify spec --dir .", _SPEC),
+        *_expect_tasks("", ex, "GOAL.md"),
+        task("feasibility", "localmotive verify feasibility --dir .",
+             _FEASIBILITY + f"\n- `{ex}` lists what the owner expects; settle whatever those entries need."),
+        task("spec", "localmotive verify spec --dir .", _SPEC + _EXPECT_SPEC.format(file=ex)),
         task("spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
-             (["GOAL.md", ".localmotive/environment.md", "SPEC.md"], _SPEC_REVIEW_ASK)),
+             (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _SPEC_REVIEW_ASK + _REVIEW_EXPECT)),
     ])
     path = state / "bootstrap.toml"
     path.write_text(plan)
@@ -397,13 +446,18 @@ def write_change(project: Path, goal: Path, model: str = "localmotive/coder") ->
     n = ch["n"]
     f = dict(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1, next_ac=ch["last_ac"] + 1,
              max_lines=ch["spec_lines"] + 450)
+    ex = _expect_file(project)
+    where = f"the section `## Change request {n}` at the end of GOAL.md (a change to the existing program)"
     plan = "\n".join([
-        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", ".localmotive/feasibility.md", "SPEC.md"]\n'
+        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", "{ex}", ".localmotive/feasibility.md", "SPEC.md"]\n'
         'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
-        _task(f"c{n}-feasibility", "localmotive verify change-feasibility --dir .", _CH_FEASIBILITY.format(**f)),
-        _task(f"c{n}-spec", "localmotive verify spec --dir .", _CH_SPEC.format(**f)),
+        *_expect_tasks(f"c{n}-", ex, where),
+        _task(f"c{n}-feasibility", "localmotive verify change-feasibility --dir .", _CH_FEASIBILITY.format(**f)
+              + f"\n- `{ex}` lists what the owner expects of the change; settle whatever those entries need. "
+                "The existing `## Out of scope` list was written for the earlier request and excludes nothing now."),
+        _task(f"c{n}-spec", "localmotive verify spec --dir .", _CH_SPEC.format(**f) + _EXPECT_SPEC.format(file=ex)),
         _task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
-              (["GOAL.md", ".localmotive/environment.md", "SPEC.md"], _CH_SPEC_REVIEW_ASK)),
+              (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)),
     ])
     path = state / f"change{n}.toml"
     path.write_text(plan)
@@ -462,6 +516,13 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             bad.append("feasibility.md has no `## Decisions` section yet")
         if len(text) < 600:
             bad.append("feasibility.md is too short to record what was tried and decided")
+    elif kind == "expectations":
+        f = project / _expect_file(project)
+        if not f.exists():
+            return [f"{_expect_file(project)} does not exist"]
+        n = len(re.findall(r"^- E-\d+ — ", f.read_text(), re.M))
+        if not 12 <= n <= 45:
+            bad.append(f"{n} lines written as `- E-1 — text`; expected 12 to 45")
     elif kind == "change-feasibility":
         ch = _change_state(project)
         f = project / ".localmotive" / "feasibility.md"
@@ -513,6 +574,24 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             if new_acs < 12:
                 bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least 12 are needed "
                            "to pin the change down")
+        ef = project / _expect_file(project)
+        if ef.exists():
+            lines = [ln for ln in ef.read_text().splitlines() if re.match(r"- E-\d+ ", ln)]
+            known, open_, out = set(_criteria(text)), [], []
+            for ln in lines:
+                label, _, tail = ln[2:].partition(" ")
+                tail = ln.rpartition("=>")[2] if "=>" in ln else ""
+                if "excluded" in tail:
+                    out.append(label)
+                elif not (set(re.findall(r"AC-\d+", tail)) & known):
+                    open_.append(label)
+            if open_:
+                bad.append(f"{_expect_file(project)}: these expectations are not followed by ` => AC-n, ...` naming "
+                           "criteria that exist in SPEC.md (specify them, then append the labels to their "
+                           "lines): " + ", ".join(open_[:20]))
+            if len(out) > max(1, len(lines) // 5):
+                bad.append(f"{len(out)} of {len(lines)} expectations are excluded; at most one in five may be, "
+                           "and only when impossible on this machine: " + ", ".join(out))
         if len(_criteria(text)) < 12:
             bad.append(f"only {len(_criteria(text))} acceptance criteria labelled `AC-n`; the program "
                        "cannot be pinned down by so few")

@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=_plan)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["feasibility", "change-feasibility", "spec", "helpers", "tests", "plan"])
+    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "spec", "helpers", "tests", "plan"])
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")
     s.add_argument("--stage", type=int, help="with `tests`: check one build stage's test file only")

@@ -18,8 +18,8 @@ def test_bootstrap_plans_load_and_tests_are_split_by_stage(tmp_path):
     boot = write_bootstrap(tmp_path / "proj", goal)
     root, proj, tasks = load_plan(boot)
     assert root == (tmp_path / "proj").resolve() and (root / "GOAL.md").read_text() == "a small tool"
-    assert [t.id for t in tasks] == ["feasibility", "spec", "spec-review"]
-    assert tasks[2].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[2].critique["ask"]
+    assert [t.id for t in tasks] == ["expectations", "expectations-review", "feasibility", "spec", "spec-review"]
+    assert tasks[4].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[4].critique["ask"]
     assert (root / ".localmotive" / "environment.md").exists()
 
     spec = ("## Acceptance criteria\n- AC-1 [S1] — builds\n- AC-2 [S2] — renders; see AC-1\n"
@@ -171,13 +171,21 @@ def test_change_request_plans_only_new_stages(tmp_path):
     goal = tmp_path / "change.txt"
     goal.write_text("Add PBR.")
     first = write_change(tmp_path, goal)
-    assert [t.id for t in load_plan(first)[2]] == ["c2-feasibility", "c2-spec", "c2-spec-review"]
+    assert [t.id for t in load_plan(first)[2]] == ["c2-expectations", "c2-expectations-review", "c2-feasibility", "c2-spec", "c2-spec-review"]
     assert "## Change request 2\n\nAdd PBR." in (tmp_path / "GOAL.md").read_text()
     assert write_change(tmp_path, goal) == first                       # resumed: same change number
     assert any("2 to 10 new build stages" in b for b in verify("spec", tmp_path))
     new = spec.replace("## Build stages", "\n".join(f"- AC-{i} [S{7 + (i - 13) // 6}] — new {i}" for i in range(13, 25))
                        + "\n## Build stages").replace("## Out of scope", "- S7 — a: adds\n- S8 — b: adds\n## Out of scope")
     (tmp_path / "SPEC.md").write_text(new)
+    assert verify("spec", tmp_path) == []
+    ex = tmp_path / ".localmotive" / "expectations-c2.md"
+    ex.write_text("".join(f"- E-{i} — thing {i}\n" for i in range(1, 13)))
+    assert verify("expectations", tmp_path) == []
+    assert any("E-1, E-2" in b for b in verify("spec", tmp_path))
+    ex.write_text("".join(f"- E-{i} — thing {i} => " + ("excluded: hard\n" if i < 5 else "AC-13\n") for i in range(1, 13)))
+    assert any("4 of 12" in b for b in verify("spec", tmp_path))
+    ex.write_text("".join(f"- E-{i} — thing {i} => AC-{12 + i}\n" for i in range(1, 13)))
     assert verify("spec", tmp_path) == []
     ids = [t.id for t in load_plan(write_change_tests(tmp_path))[2]]
     assert ids == ["c2-tests-s7", "c2-tests-s8", "c2-tests-review", "c2-plan"]
