@@ -119,8 +119,14 @@ this conversation, implement and test against. This session writes; the experime
   the substance of the program's output, not its plumbing: for every core feature at least one
   criterion with a concrete small input and the exact output values it must produce, worked out
   from the formulas in Behaviour), `## Build stages` (6 to 14 stages from an empty
-  skeleton to the complete program, each adding one slice that can be verified on its own, the
-  hardest parts cut finest), `## Out of scope`.
+  skeleton to the complete program, each written as `- S3 — title: what it adds`, the hardest
+  parts cut finest), `## Out of scope`.
+- The stages are built and tested one after another, so each must be verifiable through the
+  automatable interface as it exists when only that stage and the earlier ones are built. Say
+  for each stage what the program can already do and report at that point (for example which
+  parts of the report exist), give every stage at least two acceptance criteria, and make sure
+  no criterion of stage k needs anything from a later stage. A criterion that needs the whole
+  program belongs to the last stage that it needs.
 - At most 600 lines."""
 
 _SPEC_REVIEW_ASK = """You are reviewing a specification before any code is written. GOAL.md is what the
@@ -163,6 +169,8 @@ label: {criteria}.
   first. Use the helpers; add to them when something is missing (do not break what other test
   files use).
 - Leave other stages' criteria to their own sessions.
+- These tests will be run when only stages 1 to {num} are built. They must not require anything
+  that SPEC.md assigns to a later stage (later options, later report fields, later output files).
 - The file must be collected without error: `uv run pytest --collect-only -q`.
 """ + _TEST_RULES
 
@@ -170,7 +178,8 @@ _TESTS_REVIEW_ASK = """You are reviewing acceptance tests against a specificatio
 written. List concrete problems, most serious first, at most 15, numbered. Look for: an expected
 value that contradicts the spec or is miscalculated (redo the arithmetic); a test that depends on
 behaviour the spec does not define; a test that could pass without the feature being implemented;
-acceptance criteria with no test; helper code that builds an invalid input. Name the test function
+acceptance criteria with no test; helper code that builds an invalid input; a test in the file
+for stage k (`test_0k_...`) that can only pass once a later build stage exists. Name the test function
 for each point and say what the correct expectation is."""
 
 _TESTS_REVISE = """Revise the tests under tests/. A reviewer compared them with SPEC.md; the notes are
@@ -292,6 +301,11 @@ def _criteria(spec: str) -> list[str]:
     return sorted(set(re.findall(r"\bAC-\d+\b", part)), key=lambda c: int(c[3:]))
 
 
+def stage_numbers(spec: str) -> list[int]:
+    part = spec.split("## Build stages", 1)[-1].split("\n## ", 1)[0]
+    return sorted({int(n) for n in re.findall(r"^\s*(?:[-*]\s*)?\**S(\d+)\b", part, re.M)})
+
+
 def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | None = None,
            stage: int | None = None) -> list[str]:
     """Returns the list of problems; empty means the stage's output is acceptable."""
@@ -315,6 +329,16 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if text.count("\n") > 650:
             bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is 600")
         bad += [f"SPEC.md lacks the section heading `{h}`" for h in _SECTIONS if h not in text]
+        stages, by_stage = stage_numbers(text), criteria_by_stage(text)
+        if len(stages) < 6:
+            bad.append(f"found {len(stages)} build stages written as `- S3 — title: ...`; expected 6 to 14")
+        empty = [f"S{n}" for n in stages if not by_stage.get(n)]
+        if empty:
+            bad.append("these build stages have no acceptance criterion, so they cannot be checked on "
+                       "their own: " + ", ".join(empty))
+        unknown = [f"S{n}" for n in by_stage if n and n not in stages]
+        if unknown and stages:
+            bad.append("acceptance criteria name stages that are not in Build stages: " + ", ".join(unknown))
         loose = criteria_by_stage(text).get(0, [])
         if loose:
             bad.append("these criteria do not name their build stage as `AC-n [Sk]`: " + ", ".join(loose[:12]))

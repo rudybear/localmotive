@@ -56,6 +56,14 @@ _RULES = """Rules for this task:
 - Do not change, delete or skip existing tests to make them pass. Fix the code.
 - Keep each file you write under about 250 lines per write: create a long file with its first part,
   then add the rest with further edits. One very long reply can be cut off and lose the work.
+- Build and run early and often: after reading what you need, make the smallest change that
+  compiles or runs, check it, and grow from there. Never write more than about 150 new lines
+  without building or running them. Ending a session with code that does not build is the worst outcome.
+- When unsure how an API or library is meant to be used, look it up rather than guess: read its
+  headers or source in the project, or fetch its documentation or a public example with `curl`.
+- `.localmotive/notes.md` is the project's shared memory across sessions. When you establish a fact
+  that cost effort and a later session will need (a verified API usage, a build quirk, a decision),
+  append one or two lines to it. Do not use it for progress reports.
 - A program you just wrote can hang or eat memory. Run tests with `-x` so the first failure stops the
   run, and if a command is killed or times out, suspect an endless loop or unbounded recursion in your code.
 - The task is finished only when this command succeeds: `{check}`.
@@ -239,6 +247,8 @@ class _Run:
                 cancel: threading.Event | None = None) -> None:
         cwd = cwd or self.root
         attach = [f"@{c}" for c in self.proj.get("context", []) if (cwd / c).exists()]
+        if (cwd / ".localmotive" / "notes.md").exists():
+            attach.append("@.localmotive/notes.md")
         if self.proj.get("map", False):
             (cwd / ".localmotive" / "MAP.md").write_text(build_map(cwd) + "\n")
             attach.append("@.localmotive/MAP.md")
@@ -313,6 +323,8 @@ class _Run:
         if cwd != self.root:
             subprocess.run(["rsync", "-a", "--delete", "--exclude=.localmotive", *skip, f"{cwd}/", f"{self.root}/"],
                            check=False)
+            if (cwd / ".localmotive" / "notes.md").exists():
+                shutil.copyfile(cwd / ".localmotive" / "notes.md", self.state / "notes.md")
         self.log(f"[{task.id}] first to pass: {model}")
         self.last_winner = model
         return self.check(task)
@@ -436,7 +448,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not ok and recover and not task.free_tests:
             if run.dispute(task, out):
                 ok, how = True, " after the tests were corrected"
-            elif not any(r.get("split") and task.id.startswith(r["task"] + "-") for r in rows) \
+            elif sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 2 \
                     and run.split(task, out):
                 usage, _ = _tokens_since(root, offset)
                 with run.journal.open("a") as f:
