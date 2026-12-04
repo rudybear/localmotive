@@ -132,7 +132,13 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
     proj = data.get("project", {})
     root = (path.parent / proj.get("dir", ".")).resolve()
     tasks = []
-    for t in data.get("task", []):
+    for n, t in enumerate(data.get("task", []), 1):
+        if not isinstance(t, dict) or "id" not in t:
+            raise ValueError(f"task number {n} has no `id`")
+        if not isinstance(t.get("prompt"), str) or not t["prompt"].strip():
+            raise ValueError(f"task `{t['id']}` (number {n}) has no `prompt` string; every [[task]] needs "
+                             "id, check and prompt, and keys written after a sub-table such as "
+                             "[task.critique] belong to that sub-table, not to the task")
         check = t.get("check", proj.get("check"))
         if not check:
             raise ValueError(f"task {t.get('id')}: no check command (set one on the task or the project)")
@@ -144,7 +150,8 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
     return root, proj, tasks
 
 
-def ask_model(role: str, system: str, text: str, schema: dict | None = None, max_tokens: int = 3000) -> str:
+def ask_model(role: str, system: str, text: str, schema: dict | None = None, max_tokens: int = 3000,
+              fallback: bool = True) -> str:
     """One question to a role through the gateway. Returns the reply text ('' if nobody can answer)."""
     url = os.environ.get("LOCALMOTIVE_URL", "http://127.0.0.1:8200").rstrip("/")
     body: dict = {"model": role, "max_tokens": max_tokens,
@@ -154,7 +161,7 @@ def ask_model(role: str, system: str, text: str, schema: dict | None = None, max
     headers = {"Content-Type": "application/json"}
     if os.environ.get("LOCALMOTIVE_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["LOCALMOTIVE_API_KEY"]
-    for target in dict.fromkeys((role, "coder")):      # no reviewer in the fleet: the coder reviews itself
+    for target in dict.fromkeys((role, "coder") if fallback else (role,)):   # no reviewer: the coder reviews itself
         body["model"] = target
         try:
             req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
@@ -178,14 +185,19 @@ def _read_files(root: Path, patterns: list[str], budget: int = 110_000) -> str:
 
 
 def _critique(root: Path, task: Task, log) -> str:
+    """Notes from every reviewing role, asked at the same time (they run on different machines)."""
     c = task.critique or {}
     text = _read_files(root, list(c.get("files", [])))
     if not text:
         return ""
-    reply = ask_model("review", c.get("ask", "Review these files and list concrete problems, most serious first."),
-                      text).strip()
-    log(f"[{task.id}] reviewer wrote {len(reply)} characters")
-    return reply
+    ask = c.get("ask", "Review these files and list concrete problems, most serious first.")
+    roles = c.get("roles") or [x.strip() for x in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",")
+                               if x.strip()]
+    with concurrent.futures.ThreadPoolExecutor(len(roles)) as pool:
+        replies = list(pool.map(lambda r: ask_model(r, ask, text, fallback=False).strip(), roles))
+    notes = [f"--- reviewer {n} ---\n{r[:int(9000 / len(roles))]}" for n, r in enumerate(replies, 1) if r]
+    log(f"[{task.id}] {len(notes)} of {len(roles)} reviewers answered")
+    return "\n\n".join(notes)
 
 
 def _files_in_check(root: Path, check: str) -> list[str]:
@@ -301,9 +313,9 @@ class _Run:
             if extra:
                 prompt += "\n\n" + extra
             if review:
-                prompt += ("\n\nA reviewer (a different model) read the files and wrote the notes below. The "
+                prompt += ("\n\nReviewers (other models) read the files and wrote the notes below. A "
                            "reviewer can be wrong: check each point against the files, act on the ones that "
-                           f"hold, and ignore the rest.\n```\n{review[:6000]}\n```")
+                           f"hold, and ignore the rest.\n```\n{review[:9500]}\n```")
             note = self.state / "handoff.md"
             if attempt == 1 and not leftover:
                 note.unlink(missing_ok=True)
