@@ -16,7 +16,7 @@ Plan file (TOML):
     attempts = 3
     timeout_s = 1800               # per agent session
     check_timeout_s = 600
-    memory_max = "16G"             # agent and checks run in a memory-limited systemd scope
+    memory_max = "8G"              # agent and checks run in a memory-limited systemd scope
     rules = "extra standing instructions"
 
     [[task]]
@@ -46,6 +46,8 @@ _RULES = """Rules for this task:
 - Do not change, delete or skip existing tests to make them pass. Fix the code.
 - Keep each file you write under about 250 lines per write: create a long file with its first part,
   then add the rest with further edits. One very long reply can be cut off and lose the work.
+- A program you just wrote can hang or eat memory. Run tests with `-x` so the first failure stops the
+  run, and if a command is killed or times out, suspect an endless loop or unbounded recursion in your code.
 - The task is finished only when this command succeeds: `{check}`. Run it before you stop.
 - When it passes, reply with a two-line summary of what you changed and stop."""
 
@@ -74,7 +76,7 @@ def _bounded(cmd: list[str], mem: str | None) -> list[str]:
     """Run under a memory-limited systemd scope when possible: a looping program must not eat the machine."""
     if mem and shutil.which("systemd-run"):
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "--", *cmd]
+                "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--", *cmd]
     return cmd
 
 
@@ -109,7 +111,11 @@ def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = No
     code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem)
     if code is None:
         return False, (out + err)[-5000:] + f"\n[check killed: still running after {timeout_s:.0f}s; look for an endless loop]"
-    return code == 0, (out + err)[-6000:]
+    text = (out + err)[-6000:]
+    if code in (137, -9):
+        text += ("\n[check killed, most likely for exceeding the memory limit: look for unbounded recursion "
+                 "or a loop that allocates without end]")
+    return code == 0, text
 
 
 def _tokens_since(project: Path, offset: int) -> tuple[dict, int]:
@@ -173,7 +179,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not gi.exists():
             gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
     model = proj.get("model", "localmotive/coder")
-    mem = proj.get("memory_max", "16G") or None
+    mem = proj.get("memory_max", "8G") or None
     check_timeout = float(proj.get("check_timeout_s", 600))
     context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
     failed = 0
