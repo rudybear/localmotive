@@ -162,7 +162,7 @@ mid-size open-weights model on one GPU through `localmotive work`:
 
 | Project | Tasks | Result | Agent time |
 |---|---|---|---|
-| A statically typed language: lexer, parser, type checker, bytecode compiler, stack VM, CLI (about 2,000 lines) | 9 | 134 of 134 acceptance tests pass | 45 min counted, plus about 95 min lost to the failures below |
+| A statically typed language: lexer, parser, type checker, bytecode compiler, stack VM, CLI (about 2,000 lines) | 9 | 134 of 134 acceptance tests pass | 45 min counted, plus about 110 min lost to the failures below |
 | A durable job queue on SQLite: leases, retries, HTTP API, worker, CLI (about 600 lines) | 6 | 39 of 39 pass, every task on the first attempt | 8 min |
 
 The first project is where the guard rails in this repository came from. Each of these
