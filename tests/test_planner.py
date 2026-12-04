@@ -1,0 +1,96 @@
+"""Planner and runner recovery, with a scripted stand-in for the agent."""
+import stat
+import textwrap
+
+from localmotive.planner import probe_environment, verify, write_bootstrap
+from localmotive.work import load_plan, run_plan
+
+
+def test_environment_probe_reports_tools():
+    text = probe_environment()
+    assert "## Tools on PATH" in text and "python3" in text
+
+
+def test_bootstrap_plan_loads_and_has_review_stages(tmp_path):
+    goal = tmp_path / "goal.txt"
+    goal.write_text("a small tool")
+    boot = write_bootstrap(tmp_path / "proj", goal)
+    root, proj, tasks = load_plan(boot)
+    assert root == (tmp_path / "proj").resolve() and (root / "GOAL.md").read_text() == "a small tool"
+    assert [t.id for t in tasks] == ["spec", "spec-review", "tests", "tests-review", "plan"]
+    assert tasks[1].critique["files"][-1] == "SPEC.md" and "reviewing a specification" in tasks[1].critique["ask"]
+    assert all(t.free_tests for t in tasks) and 'prompt = """' in tasks[4].prompt
+    assert (root / ".localmotive" / "environment.md").exists()
+
+
+def test_verify_spec_names_what_is_missing(tmp_path):
+    assert verify("spec", tmp_path) == ["SPEC.md does not exist"]
+    (tmp_path / "SPEC.md").write_text("## Overview\n" + "x" * 4000)
+    bad = verify("spec", tmp_path)
+    assert any("## Acceptance criteria" in b for b in bad) and any("build.sh" in b for b in bad)
+
+
+_PLAN = '''
+[project]
+dir = "."
+attempts = 1
+memory_max = ""
+[[task]]
+id = "a"
+check = "test -f one.txt && test -f two.txt"
+prompt = """
+Create one.txt and two.txt. This prompt is long enough to stand on its own, as the checker demands.
+"""
+[[task]]
+id = "b"
+check = "test -f three.txt"
+prompt = """
+Create three.txt. This prompt is long enough to stand on its own, as the plan checker demands.
+"""
+'''
+
+
+def test_verify_plan_checks_test_coverage_and_replacement(tmp_path):
+    (tmp_path / "plan.toml").write_text(_PLAN)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_01_x.py").write_text("")
+    bad = verify("plan", tmp_path)
+    assert any("test_01_x.py is not run" in b for b in bad) and any("2 tasks" in b for b in bad)
+    assert any("still in the plan" in b for b in verify("plan", tmp_path, replaced="a"))
+
+
+_FAKE_AGENT = r'''#!/usr/bin/env python3
+"""Stands in for the agent: cannot do task `a` in one go, can split it, can do the parts."""
+import pathlib, re, sys
+prompt = sys.argv[-1]
+tid = re.search(r"Task `([\w-]+)`", prompt).group(1)
+if tid == "split-a":
+    plan = pathlib.Path("plan.toml").read_text()
+    head, rest = plan.split("[[task]]", 1)
+    b = "[[task]]" + rest.split("[[task]]", 1)[1]
+    part = '[[task]]\nid = "a-{n}"\ncheck = "{c}"\nprompt = """\nPart {n} of the work on a, described at enough length for the plan checker to accept it.\n"""\n'
+    pathlib.Path("plan.toml").write_text(head + part.format(n=1, c="test -f one.txt")
+                                         + part.format(n=2, c="test -f one.txt && test -f two.txt") + b)
+elif tid == "a-1":
+    pathlib.Path("one.txt").write_text("1")
+elif tid == "a-2":
+    pathlib.Path("two.txt").write_text("2")
+elif tid == "b":
+    pathlib.Path("three.txt").write_text("3")
+'''
+
+
+def test_failed_task_is_split_and_the_plan_continues(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALMOTIVE_URL", "http://127.0.0.1:9")      # no reviewer reachable
+    monkeypatch.setenv("LOCALMOTIVE_PI_EXT", "unused")
+    agent = tmp_path / "agent"
+    agent.write_text(textwrap.dedent(_FAKE_AGENT))
+    agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "plan.toml").write_text(_PLAN.replace('attempts = 1', 'attempts = 1\nscript_min_count = 99'))
+    lines = []
+    assert run_plan(proj / "plan.toml", pi_bin=str(agent), log=lines.append) == 0, "\n".join(lines)
+    assert all((proj / f).exists() for f in ("one.txt", "two.txt", "three.txt"))
+    assert any("split into smaller tasks: a-1, a-2" in x for x in lines), lines
+    assert [t.id for t in load_plan(proj / "plan.toml")[2]] == ["a-1", "a-2", "b"]

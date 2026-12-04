@@ -29,10 +29,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -62,6 +66,8 @@ class Task:
     check: str
     attempts: int
     timeout_s: float
+    critique: dict | None = None      # {files: [...], ask: "..."}: a second model reads them first
+    free_tests: bool = False          # this task may change tests (planning and test repair)
 
 
 def _ext_path() -> str:
@@ -75,8 +81,13 @@ def _ext_path() -> str:
     raise FileNotFoundError("pi extension not found; set LOCALMOTIVE_PI_EXT to pi/index.ts")
 
 
+def _env() -> dict:
+    """Sessions and checks can call `localmotive` (for example `localmotive verify plan`)."""
+    return {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
+
+
 def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = None) -> tuple[bool, str]:
-    code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem)
+    code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem, env=_env())
     if code is None:
         return False, (out + err)[-5000:] + f"\n[check killed: still running after {timeout_s:.0f}s; look for an endless loop]"
     text = (out + err)[-6000:]
@@ -122,55 +133,121 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
         if not check:
             raise ValueError(f"task {t.get('id')}: no check command (set one on the task or the project)")
         tasks.append(Task(str(t["id"]), t["prompt"].strip(), check, int(t.get("attempts", proj.get("attempts", 3))),
-                          float(t.get("timeout_s", proj.get("timeout_s", 1800)))))
+                          float(t.get("timeout_s", proj.get("timeout_s", 1800))), t.get("critique"),
+                          bool(t.get("free_tests", False))))
     if len({t.id for t in tasks}) != len(tasks):
         raise ValueError("task ids must be unique")
     return root, proj, tasks
 
 
-def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log=print) -> int:
-    root, proj, tasks = load_plan(path)
-    root.mkdir(parents=True, exist_ok=True)
-    pi_bin = pi_bin or shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi")
-    state_dir = root / ".localmotive"
-    state_dir.mkdir(exist_ok=True)
-    journal = state_dir / "work.jsonl"
-    done = set()
-    if journal.exists():
-        for line in journal.read_text().splitlines():
-            row = json.loads(line)
-            if row.get("ok"):
-                done.add(row["task"])
-    if not (root / ".git").exists():
-        _git(root, "init", "-q")
-        gi = root / ".gitignore"
-        if not gi.exists():
-            gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
-    model = proj.get("model", "localmotive/coder")
-    mem = proj.get("memory_max", "8G") or None
-    check_timeout = float(proj.get("check_timeout_s", 300))
-    use_map = bool(proj.get("map", False))
-    context = [f"@{c}" for c in proj.get("context", []) if (root / c).exists()]
-    failed = 0
-    for task in tasks:
-        if only and task.id != only:
+def ask_model(role: str, system: str, text: str, schema: dict | None = None, max_tokens: int = 3000) -> str:
+    """One question to a role through the gateway. Returns the reply text ('' if nobody can answer)."""
+    url = os.environ.get("LOCALMOTIVE_URL", "http://127.0.0.1:8200").rstrip("/")
+    body: dict = {"model": role, "max_tokens": max_tokens,
+                  "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("LOCALMOTIVE_API_KEY"):
+        headers["Authorization"] = "Bearer " + os.environ["LOCALMOTIVE_API_KEY"]
+    for target in dict.fromkeys((role, "coder")):      # no reviewer in the fleet: the coder reviews itself
+        body["model"] = target
+        try:
+            req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
+            with urllib.request.urlopen(req, timeout=900) as r:
+                return json.load(r)["choices"][0]["message"].get("content") or ""
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
             continue
-        if task.id in done and not only:
-            log(f"[{task.id}] already done")
-            continue
-        _, offset = _tokens_since(root, 0)
-        t0 = time.monotonic()
+    return ""
+
+
+def _read_files(root: Path, patterns: list[str], budget: int = 110_000) -> str:
+    parts, left = [], budget
+    for pat in patterns:
+        for f in sorted(root.glob(pat)):
+            if not f.is_file() or left <= 0:
+                continue
+            text = f.read_text(errors="replace")[:left]
+            left -= len(text)
+            parts.append(f"===== {f.relative_to(root)} =====\n{text}")
+    return "\n\n".join(parts)
+
+
+def _critique(root: Path, task: Task, log) -> str:
+    c = task.critique or {}
+    text = _read_files(root, list(c.get("files", [])))
+    if not text:
+        return ""
+    reply = ask_model("review", c.get("ask", "Review these files and list concrete problems, most serious first."),
+                      text).strip()
+    log(f"[{task.id}] reviewer wrote {len(reply)} characters")
+    return reply
+
+
+def _files_in_check(root: Path, check: str) -> list[str]:
+    return [w for w in dict.fromkeys(re.findall(r"[\w./-]+\.\w+", check)) if (root / w).is_file()]
+
+
+_VERDICT = {"type": "object", "required": ["fault", "reason"],
+            "properties": {"fault": {"type": "string", "enum": ["tests", "code"]}, "reason": {"type": "string"}}}
+
+
+class _Run:
+    """One plan run: sessions, checks, journal."""
+
+    def __init__(self, path: Path, pi_bin: str | None, log):
+        self.path, self.log = path, log
+        self.root, self.proj, self.tasks = load_plan(path)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.pi = pi_bin or shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi")
+        self.state = self.root / ".localmotive"
+        self.state.mkdir(exist_ok=True)
+        self.journal = self.state / "work.jsonl"
+        self.model = self.proj.get("model", "localmotive/coder")
+        self.mem = self.proj.get("memory_max", "8G") or None
+        self.check_timeout = float(self.proj.get("check_timeout_s", 300))
+
+    def rows(self) -> list[dict]:
+        return [json.loads(x) for x in self.journal.read_text().splitlines()] if self.journal.exists() else []
+
+    def check(self, task: Task) -> tuple[bool, str]:
+        return _run_check(task.check, self.root, self.check_timeout, self.mem)
+
+    def session(self, task: Task, prompt: str) -> None:
+        attach = [f"@{c}" for c in self.proj.get("context", []) if (self.root / c).exists()]
+        if self.proj.get("map", False):
+            (self.state / "MAP.md").write_text(build_map(self.root) + "\n")
+            attach.append("@.localmotive/MAP.md")
+        code, pout, perr = _run([self.pi, "-e", _ext_path(), "--model", self.model, "--no-session", "-nc",
+                                 "-p", *attach, prompt], self.root, task.timeout_s, self.mem,
+                                env={**_env(), "LOCALMOTIVE_CHECK": task.check,
+                                     "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.check_timeout))})
+        (self.state / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
+        if code is None:
+            self.log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s")
+
+    def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
+        """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
         ok, out, attempt = False, "", 0
         # Unfinished work from an interrupted run: tell the first attempt how its check fails.
-        dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=root,
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=self.root,
                                capture_output=True, text=True).stdout.strip()
-        leftover = _run_check(task.check, root, check_timeout, mem)[1] if dirty else ""
+        leftover = self.check(task)[1] if dirty else ""
+        review = _critique(self.root, task, self.log) if task.critique else ""
+        rules = _RULES if not task.free_tests else _RULES.replace(
+            "- Do not change, delete or skip existing tests to make them pass. Fix the code.\n", "")
         # A task whose check already passes (resumed run) still gets one attempt: checks can be loose.
         for attempt in range(1, task.attempts + 1):
-            prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + _RULES.format(check=task.check)
-            if proj.get("rules"):
-                prompt += "\n" + proj["rules"].strip()
-            note = state_dir / "handoff.md"
+            prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + rules.format(check=task.check)
+            if self.proj.get("rules") and not task.free_tests:
+                prompt += "\n" + self.proj["rules"].strip()
+            if extra:
+                prompt += "\n\n" + extra
+            if review:
+                prompt += ("\n\nA reviewer (a different model) read the files and wrote the notes below. The "
+                           "reviewer can be wrong: check each point against the files, act on the ones that "
+                           f"hold, and ignore the rest.\n```\n{review[:6000]}\n```")
+            note = self.state / "handoff.md"
             if attempt == 1 and not leftover:
                 note.unlink(missing_ok=True)
             if note.exists():
@@ -180,40 +257,117 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
                            f"Find the cause and fix it.")
-            log(f"[{task.id}] attempt {attempt}/{task.attempts}")
-            attach = list(context)
-            if use_map:
-                (state_dir / "MAP.md").write_text(build_map(root) + "\n")
-                attach.append("@.localmotive/MAP.md")
-            code, pout, perr = _run([pi_bin, "-e", _ext_path(), "--model", model, "--no-session", "-nc",
-                                     "-p", *attach, prompt], root, task.timeout_s, mem,
-                                    env={"LOCALMOTIVE_CHECK": task.check,
-                                         "LOCALMOTIVE_CHECK_TIMEOUT": str(int(check_timeout))})
-            (state_dir / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
-            if code is None:
-                log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s")
-            ok, out = _run_check(task.check, root, check_timeout, mem)
+            self.log(f"[{task.id}] attempt {attempt}/{task.attempts}")
+            self.session(task, prompt)
+            ok, out = self.check(task)
             if ok:
                 break
-            log(f"[{task.id}] check failed")
+            self.log(f"[{task.id}] check failed")
+        return ok, out, attempt
+
+    # --- recovery: when a task has used all its attempts ---------------------------------
+    def dispute(self, task: Task, out: str) -> bool:
+        """Ask the reviewer whether the tests or the code are at fault; repair the tests if it is them."""
+        files = _files_in_check(self.root, task.check)
+        text = (f"Task:\n{task.prompt}\n\nCheck command: {task.check}\n\nEnd of its output after "
+                f"{task.attempts} failed attempts:\n{out[-5000:]}\n\n"
+                + _read_files(self.root, [*self.proj.get("context", []), *files], 90_000))
+        raw = ask_model("review", "An implementation keeps failing its acceptance check. Decide where the fault "
+                        "is. Answer 'tests' only if a test contradicts the specification, expects a value "
+                        "that is miscalculated, or cannot pass for any correct implementation; name the test "
+                        "and say exactly what is wrong. Otherwise answer 'code'.", text, _VERDICT, 1500)
+        try:
+            verdict = json.loads(raw)
+        except ValueError:
+            return False
+        self.log(f"[{task.id}] reviewer verdict: {verdict.get('fault')}: {str(verdict.get('reason'))[:300]}")
+        if verdict.get("fault") != "tests":
+            return False
+        fix = Task(task.id, task.prompt, task.check, 2, task.timeout_s, None, True)
+        ok, _, _ = self.attempt_task(fix, extra=(
+            "This task failed repeatedly and a reviewer believes the acceptance tests are at fault:\n"
+            f"{verdict.get('reason')}\n\nCheck that claim against the specification. If a test really "
+            "contradicts the specification or expects a miscalculated value, correct that test and say so "
+            "in a comment next to it. Change nothing else in the tests and never weaken a test that agrees "
+            "with the specification. Then finish the task."))
+        return ok
+
+    def split(self, task: Task, out: str) -> bool:
+        """Have a session replace the failed task in the plan with smaller ones."""
+        before = self.path.read_text()
+        rel = os.path.relpath(self.path, self.root)
+        job = Task(f"split-{task.id}", (
+            f"Task `{task.id}` in `{rel}` failed {task.attempts} attempts; it is too large or too vague for one "
+            f"session. Its work so far is in the files. Rewrite `{rel}`: replace the single `[[task]]` entry "
+            f"with id `{task.id}` by 2 to 4 smaller tasks with ids `{task.id}-1`, `{task.id}-2`, ... that reach "
+            "the same result in steps. Look at the code and at the failing check output first, so the steps "
+            "start from what already works. Each new task needs its own narrower `check` (for example the "
+            "build alone, then selected tests with `pytest -k`), and the last one must keep the original "
+            "check exactly. Give each a prompt that says precisely what to do and what the likely cause of "
+            "the earlier failure is. Do not change any other task or the [project] table, and do not "
+            f"change code or tests in this session.\n\nEnd of the failing check output:\n```\n{out[-3000:]}\n```"),
+            f"localmotive verify plan --dir . --plan {rel} --replaced {task.id}", 2, 900, None, True)
+        ok, _, _ = self.attempt_task(job)
+        if not ok:
+            self.path.write_text(before)
+        return ok
+
+
+def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log=print) -> int:
+    run = _Run(path, pi_bin, log)
+    root, proj = run.root, run.proj
+    if not (root / ".git").exists():
+        _git(root, "init", "-q")
+        gi = root / ".gitignore"
+        if not gi.exists():
+            gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
+    recover = bool(proj.get("recover", True))
+    i = 0
+    while i < len(run.tasks):
+        task = run.tasks[i]
+        i += 1
+        if only and task.id != only:
+            continue
+        rows = run.rows()
+        if any(r["task"] == task.id and r.get("ok") for r in rows) and not only:
+            log(f"[{task.id}] already done")
+            continue
+        _, offset = _tokens_since(root, 0)
+        t0 = time.monotonic()
+        ok, out, attempt = run.attempt_task(task)
+        how = ""
+        if not ok and recover and not task.free_tests:
+            if run.dispute(task, out):
+                ok, how = True, " after the tests were corrected"
+            elif not any(r.get("split") and task.id.startswith(r["task"] + "-") for r in rows) \
+                    and run.split(task, out):
+                usage, _ = _tokens_since(root, offset)
+                with run.journal.open("a") as f:
+                    f.write(json.dumps({"task": task.id, "ok": False, "split": True, "attempts": attempt,
+                                        "seconds": round(time.monotonic() - t0, 1), "ts": int(time.time()),
+                                        **usage}) + "\n")
+                _, _, run.tasks = load_plan(path)
+                log(f"[{task.id}] split into smaller tasks: "
+                    f"{', '.join(t.id for t in run.tasks if t.id.startswith(task.id + '-'))}")
+                i = next((k for k, t in enumerate(run.tasks) if t.id.startswith(task.id + "-")), len(run.tasks))
+                continue
         usage, _ = _tokens_since(root, offset)
         row = {"task": task.id, "ok": ok, "attempts": attempt, "seconds": round(time.monotonic() - t0, 1),
                "ts": int(time.time()), **usage}
-        with journal.open("a") as f:
+        with run.journal.open("a") as f:
             f.write(json.dumps(row) + "\n")
-        log(f"[{task.id}] {'done' if ok else 'FAILED'} in {row['seconds']}s, {attempt} attempt(s), "
+        log(f"[{task.id}] {'done' if ok else 'FAILED'}{how} in {row['seconds']}s, {attempt} attempt(s), "
             f"{usage['prompt_tokens']} prompt / {usage['output_tokens']} output tokens, {usage['tool_calls']} tool calls")
         if not ok:
-            failed += 1
             log(f"[{task.id}] stopping: later tasks build on this one. Check output:\n{out[-1500:]}")
-            break
+            return 1
         _git(root, "add", "-A")
         _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost",
-             "commit", "-q", "-m", f"{task.id}: done by {model} in {attempt} attempt(s)")
+             "commit", "-q", "-m", f"{task.id}: done by {run.model} in {attempt} attempt(s){how}")
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")
-    return 1 if failed else 0
+    return 0
 
 
 def report(path: Path) -> str:

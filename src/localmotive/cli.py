@@ -73,6 +73,28 @@ def _work(a) -> int:
     return run_plan(Path(a.plan), only=a.only)
 
 
+def _plan(a) -> int:
+    from pathlib import Path
+    from .planner import write_bootstrap
+    from .work import run_plan
+    project = Path(a.dir).resolve()
+    boot = write_bootstrap(project, Path(a.goal), a.model)
+    code = run_plan(boot)
+    if code == 0 and a.build:
+        code = run_plan(project / "plan.toml")
+    return code
+
+
+def _verify(a) -> int:
+    from pathlib import Path
+    from .planner import verify
+    bad = verify(a.kind, Path(a.dir).resolve(), a.plan, a.replaced)
+    for b in bad:
+        print("PROBLEM: " + b)
+    print("ok" if not bad else f"{len(bad)} problem(s)")
+    return 1 if bad else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="localmotive", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -119,6 +141,20 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--only", help="run just this task id")
     s.add_argument("--report", action="store_true", help="print time and tokens per task and exit")
     s.set_defaults(fn=_work)
+
+    s = sub.add_parser("plan", help="from a goal file to SPEC.md, acceptance tests and plan.toml, written by the fleet")
+    s.add_argument("goal", help="a text file with what you want, in your own words")
+    s.add_argument("--dir", required=True, help="project directory (created if missing)")
+    s.add_argument("--model", default="localmotive/coder")
+    s.add_argument("--build", action="store_true", help="carry out the resulting plan straight away")
+    s.set_defaults(fn=_plan)
+
+    s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
+    s.add_argument("kind", choices=["spec", "tests", "plan"])
+    s.add_argument("--dir", default=".")
+    s.add_argument("--plan", default="plan.toml")
+    s.add_argument("--replaced", help="a task id that must have been replaced by smaller tasks")
+    s.set_defaults(fn=_verify)
 
     a = p.parse_args(argv)
     return a.fn(a)

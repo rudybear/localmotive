@@ -1,0 +1,275 @@
+"""Planner: turn a goal written by a person into a specification, acceptance tests and a task plan.
+
+Everything is written by the fleet's own models. The stages are ordinary runner tasks, each
+with a mechanical check, and a second model (the `review` role) reads the result of each
+stage before it is revised. The person supplies only the goal file.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from .proc import run
+from .work import load_plan
+
+_TOOLS = ["gcc", "g++", "clang", "clang++", "cmake", "ninja", "make", "meson", "pkg-config", "python3", "uv",
+          "pip", "node", "npm", "cargo", "rustc", "go", "java", "javac", "dotnet", "zig", "git", "curl", "wget",
+          "glslc", "glslangValidator", "vulkaninfo", "nvidia-smi", "nvcc", "docker", "sqlite3", "ffmpeg",
+          "xvfb-run", "valgrind", "gdb"]
+
+
+def _out(cmd: list[str], timeout: float = 15) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def probe_environment() -> str:
+    """Facts about this machine, gathered without any model."""
+    lines = ["# This machine", "", "Gathered automatically. Check anything you depend on by running it.", ""]
+    lines.append(f"- OS: {_out(['uname', '-srm'])}")
+    rel = Path("/etc/os-release")
+    if rel.exists():
+        m = re.search(r'PRETTY_NAME="?([^"\n]+)', rel.read_text())
+        if m:
+            lines.append(f"- Distribution: {m.group(1)}")
+    lines.append(f"- CPU cores: {os.cpu_count()}")
+    mem = re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text()) if Path("/proc/meminfo").exists() else None
+    if mem:
+        lines.append(f"- Memory: {int(mem.group(1)) // 1048576} GB")
+    root = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0 if shutil.which("sudo") else False
+    lines.append(f"- Root access: {'yes (sudo without password)' if root else 'no: nothing can be installed system-wide'}")
+    net = subprocess.run(["curl", "-sI", "-m", "8", "https://github.com"], capture_output=True).returncode == 0 \
+        if shutil.which("curl") else False
+    lines.append(f"- Internet: {'reachable (source can be fetched into the project)' if net else 'not reachable'}")
+    lines.append(f"- Display: {'DISPLAY=' + os.environ['DISPLAY'] if os.environ.get('DISPLAY') else 'none set (headless)'}")
+    gpu = _out(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"])
+    if gpu:
+        lines.append(f"- GPU: {gpu.splitlines()[0]}")
+    vk = _out(["vulkaninfo", "--summary"])
+    if vk:
+        devs = re.findall(r"deviceName\s+=\s+(.+)", vk)
+        api = re.findall(r"apiVersion\s+=\s+(\S+)", vk)
+        lines.append(f"- Vulkan devices: {'; '.join(devs)} (API {', '.join(sorted(set(api)))})")
+    lines += ["", "## Tools on PATH", ""]
+    have, missing = [], []
+    for t in _TOOLS:
+        path = shutil.which(t)
+        if not path:
+            missing.append(t)
+            continue
+        ver = _out([t, "--version"], 8).splitlines()
+        have.append(f"- `{t}`: {ver[0][:90] if ver else path}")
+    lines += have + ["", "Not found: " + ", ".join(missing)]
+    libs = _out(["pkg-config", "--list-all"])
+    if libs:
+        names = sorted(x.split()[0] for x in libs.splitlines() if x.strip())
+        lines += ["", "## Development libraries known to pkg-config", "", ", ".join(names)[:6000]]
+    return "\n".join(lines) + "\n"
+
+
+_SPEC = """You are the architect. Read GOAL.md (the owner's request, in their own words) and
+.localmotive/environment.md (what this machine has). Write SPEC.md: the specification that later
+sessions, which will not see this conversation, implement and test against.
+
+- Be faithful to GOAL.md. Every requirement stated there is a hard requirement in the spec.
+  Do not replace a required technology with an easier one.
+- Choose the language, build system and third-party code. Only choose what works on this machine
+  without root. Before you commit to a choice, prove it with a command: compile and run a
+  ten-line program against the key library or API, and delete the experiment afterwards.
+- Third-party source is fetched into `third_party/` by an idempotent `./setup.sh`; nothing is
+  installed system-wide. `./build.sh` builds everything, prints little on success and exits
+  non-zero on failure. Specify both scripts' behaviour; do not write them now.
+- Everything must be checkable by a script with no person present. Define the automatable
+  interface exactly: a headless or batch mode, command-line options, exit codes, output files and
+  their formats, and a machine-readable report of what the program did.
+- Specify behaviour precisely enough that two engineers would produce the same observable
+  result: formulas, conventions, coordinate systems, units, defaults and edge cases. Where the
+  goal leaves a choice open, make the simplest choice that honours the goal and write it down.
+- Required sections, with these exact headings: `## Overview`, `## Build`, `## Interface`,
+  `## Behaviour`, `## Acceptance criteria` (a numbered list of statements a test can check,
+  each naming the build stage it belongs to), `## Build stages` (6 to 14 stages from an empty
+  skeleton to the complete program, each adding one slice that can be verified on its own, the
+  hardest parts cut finest), `## Out of scope`.
+- At most 400 lines. Write the file in parts of at most 150 lines."""
+
+_SPEC_REVIEW_ASK = """You are reviewing a specification before any code is written. GOAL.md is what the
+owner asked for. List concrete problems in SPEC.md, most serious first, at most 15, numbered:
+requirements of the goal that are missing or weakened; behaviour left so open that a test could not
+be written from the text; statements no script could check; choices unlikely to work on the machine
+described in environment.md; contradictions; build stages that are too large for one working
+session of a few hundred lines. Quote the passage each point is about. Do not rewrite the spec."""
+
+_SPEC_REVISE = """Revise SPEC.md. A reviewer has read it against GOAL.md; the notes are below. Fix every
+point that holds, keep the required section headings, keep it under 400 lines, and keep it
+faithful to GOAL.md. Edit the file in place; do not start over."""
+
+_TESTS = """Write the acceptance tests for SPEC.md. Do not implement the program.
+
+- Tests are pytest files under `tests/` that drive the built program from outside (subprocess,
+  files it reads and writes), whatever language the program is in.
+- One file per build stage, in stage order: `tests/test_01_<stage>.py`, `tests/test_02_<stage>.py`, ...
+  Shared helpers (running the program, building inputs, reading outputs) go in `tests/conftest.py`
+  or `tests/helpers.py`.
+- Inputs are generated by the tests themselves from code, never downloaded and never binary files
+  committed by hand. Choose inputs for which the right answer is obvious and exact, and derive each
+  expected value from the spec in a comment next to it. Allow for rounding with a small tolerance.
+- Every acceptance criterion is covered by at least one test; put the criterion number in the
+  test's docstring. A test must not be able to pass before its feature exists.
+- Create `pyproject.toml` (name, version, requires-python, dependencies with pytest and what the
+  helpers import) so that `uv run pytest` works, and run `uv lock`.
+- The tests must be collected without error now, although they cannot pass yet:
+  `uv run pytest --collect-only -q`. Verify your helpers by calling them in a scratch script
+  (for example generate one input file and inspect it), then delete the scratch script.
+- Write one test file per step; keep each write under 250 lines."""
+
+_TESTS_REVIEW_ASK = """You are reviewing acceptance tests against a specification before any code is
+written. List concrete problems, most serious first, at most 15, numbered. Look for: an expected
+value that contradicts the spec or is miscalculated (redo the arithmetic); a test that depends on
+behaviour the spec does not define; a test that could pass without the feature being implemented;
+acceptance criteria with no test; helper code that builds an invalid input. Name the test function
+for each point and say what the correct expectation is."""
+
+_TESTS_REVISE = """Revise the tests under tests/. A reviewer compared them with SPEC.md; the notes are
+below. For each point that holds, correct the test (redo the calculation yourself and show it in
+the comment). If the spec itself is ambiguous on a point, fix SPEC.md so that it is exact. Tests
+must still be collected without error."""
+
+_PLAN = """Write `plan.toml`: the task list that fresh sessions will carry out one at a time. Each
+session sees only SPEC.md and its own task text, so the text must stand on its own.
+
+Format:
+
+    [project]
+    dir = "."
+    model = "localmotive/coder"
+    context = ["SPEC.md"]
+    attempts = 3
+    timeout_s = 1800
+    check_timeout_s = 600
+    memory_max = "16G"
+    rules = "The tests under tests/ are the acceptance tests. Never edit, skip or delete them."
+
+    [[task]]
+    id = "short-name"
+    check = "./build.sh && uv run pytest -q -x tests/test_01_skeleton.py"
+    prompt = \"\"\"
+    What to build, which SPEC sections define it, which test file to read first, what to leave
+    for later tasks, and the pitfalls you can foresee.
+    \"\"\"
+
+- One task per build stage of SPEC.md, in order; split a stage that needs more than about 400
+  new lines. Between 6 and 20 tasks.
+- The first task creates `setup.sh`, `build.sh` and a skeleton that builds and runs.
+- Each check builds, then runs that stage's test file and every earlier one, so nothing regresses.
+  Every file `tests/test_*.py` must appear in some check, and the last task's check runs all of them.
+- Verify with `localmotive verify plan --dir .` before you stop."""
+
+
+def write_bootstrap(project: Path, goal: Path, model: str = "localmotive/coder") -> Path:
+    """Create the project directory and the plan that produces SPEC.md, the tests and plan.toml."""
+    project.mkdir(parents=True, exist_ok=True)
+    state = project / ".localmotive"
+    state.mkdir(exist_ok=True)
+    if not (project / "GOAL.md").exists():
+        shutil.copyfile(goal, project / "GOAL.md")
+    (state / "environment.md").write_text(probe_environment())
+    if not (project / ".gitignore").exists():
+        (project / ".gitignore").write_text(
+            ".localmotive/*\n!.localmotive/scripts/\n!.localmotive/environment.md\n.venv/\n__pycache__/\nbuild/\n")
+
+    def task(tid: str, check: str, prompt: str, critique: tuple[list[str], str] | None = None) -> str:
+        t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\nprompt = \'\'\'\n{prompt}\n\'\'\'\n"
+        if critique:
+            files = ", ".join(f'"{f}"' for f in critique[0])
+            t += f"[task.critique]\nfiles = [{files}]\nask = \'\'\'\n{critique[1]}\n\'\'\'\n"
+        return t
+
+    plan = "\n".join([
+        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", "SPEC.md"]\n'
+        'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
+        task("spec", "localmotive verify spec --dir .", _SPEC),
+        task("spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
+             (["GOAL.md", ".localmotive/environment.md", "SPEC.md"], _SPEC_REVIEW_ASK)),
+        task("tests", "localmotive verify tests --dir .", _TESTS),
+        task("tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
+             (["SPEC.md", "tests/*.py"], _TESTS_REVIEW_ASK)),
+        task("plan", "localmotive verify plan --dir .", _PLAN),
+    ])
+    path = state / "bootstrap.toml"
+    path.write_text(plan)
+    return path
+
+
+# --- mechanical checks of what the planning sessions produced ---------------------------------
+
+_SECTIONS = ["## Overview", "## Build", "## Interface", "## Behaviour", "## Acceptance criteria",
+             "## Build stages", "## Out of scope"]
+
+
+def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | None = None) -> list[str]:
+    """Returns the list of problems; empty means the stage's output is acceptable."""
+    bad: list[str] = []
+    if kind == "spec":
+        f = project / "SPEC.md"
+        if not f.exists():
+            return ["SPEC.md does not exist"]
+        text = f.read_text()
+        if len(text) < 3000:
+            bad.append(f"SPEC.md is only {len(text)} characters; it cannot be precise enough")
+        if text.count("\n") > 450:
+            bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is 400")
+        bad += [f"SPEC.md lacks the section heading `{h}`" for h in _SECTIONS if h not in text]
+        for script in ("setup.sh", "build.sh"):
+            if script not in text:
+                bad.append(f"SPEC.md does not describe `{script}`")
+    elif kind == "tests":
+        files = sorted((project / "tests").glob("test_*.py"))
+        if len(files) < 3:
+            bad.append(f"expected one test file per build stage under tests/, found {len(files)}")
+        if not (project / "pyproject.toml").exists():
+            bad.append("pyproject.toml is missing, so `uv run pytest` cannot work")
+        code, out, err = run(["uv", "run", "pytest", "--collect-only", "-q"], project, 300, "8G")
+        if code != 0:
+            bad.append("`uv run pytest --collect-only -q` failed:\n" + (out + err)[-2500:])
+        else:
+            m = re.search(r"(\d+) tests? collected", out)
+            if not m or int(m.group(1)) < 15:
+                bad.append(f"only {m.group(1) if m else 0} tests collected; the acceptance criteria need more")
+    elif kind == "plan":
+        path = project / plan
+        try:
+            root, proj, tasks = load_plan(path)
+        except (OSError, ValueError, KeyError) as e:
+            return [f"{plan} cannot be loaded: {e}"]
+        if root != project.resolve():
+            bad.append('[project] dir must be "." relative to the plan file' if plan == "plan.toml" else
+                       "[project] dir no longer points at the project")
+        if not replaced and not 4 <= len(tasks) <= 30:
+            bad.append(f"{len(tasks)} tasks; expected between 6 and 20")
+        covered = " ".join(t.check for t in tasks)
+        for t in tasks:
+            for ref in re.findall(r"tests/[\w./-]+\.py", t.check):
+                if not (project / ref).exists():
+                    bad.append(f"task {t.id}: check names {ref}, which does not exist")
+            if len(t.prompt) < 80:
+                bad.append(f"task {t.id}: the prompt is too short to stand on its own")
+        runs_all = bool(tasks) and re.search(r"pytest(?!.*tests/test_)", tasks[-1].check) is not None
+        for f in sorted((project / "tests").glob("test_*.py")):
+            if f"tests/{f.name}" not in covered and not runs_all:
+                bad.append(f"tests/{f.name} is not run by any task's check")
+        if replaced:
+            ids = [t.id for t in tasks]
+            if replaced in ids:
+                bad.append(f"task `{replaced}` is still in the plan; replace it with smaller tasks")
+            parts = [i for i in ids if i.startswith(replaced + "-")]
+            if not 2 <= len(parts) <= 4:
+                bad.append(f"expected 2 to 4 tasks named `{replaced}-1`, `{replaced}-2`, ...; found {len(parts)}")
+    else:
+        bad.append(f"unknown kind {kind!r}")
+    return bad
