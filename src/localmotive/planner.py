@@ -29,6 +29,19 @@ def _out(cmd: list[str], timeout: float = 15) -> str:
         return ""
 
 
+def preflight() -> list[str]:
+    """Things wrong with this machine that would send a plan down the wrong road."""
+    bad = []
+    if Path("/proc/driver/nvidia/version").exists() and shutil.which("nvidia-smi"):
+        r = subprocess.run(["nvidia-smi"], capture_output=True, text=True)
+        if r.returncode != 0:
+            bad.append("an NVIDIA GPU driver is loaded but `nvidia-smi` fails ("
+                       + (r.stdout or r.stderr).strip().splitlines()[0][:160]
+                       + "). New programs cannot use the GPU until this is fixed, usually by a reboot after "
+                         "a driver update.")
+    return bad
+
+
 def probe_environment() -> str:
     """Facts about this machine, gathered without any model."""
     lines = ["# This machine", "", "Gathered automatically. Check anything you depend on by running it.", ""]
@@ -49,7 +62,7 @@ def probe_environment() -> str:
     lines.append(f"- Internet: {'reachable (source can be fetched into the project)' if net else 'not reachable'}")
     lines.append(f"- Display: {'DISPLAY=' + os.environ['DISPLAY'] if os.environ.get('DISPLAY') else 'none set (headless)'}")
     gpu = _out(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"])
-    if gpu:
+    if gpu and not preflight():
         lines.append(f"- GPU: {gpu.splitlines()[0]}")
     vk = _out(["vulkaninfo", "--summary"])
     if vk:

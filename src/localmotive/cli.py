@@ -75,8 +75,15 @@ def _work(a) -> int:
 
 def _plan(a) -> int:
     from pathlib import Path
-    from .planner import write_bootstrap, write_tests_plan
+    from .planner import preflight, write_bootstrap, write_tests_plan
     from .work import run_plan
+    problems = preflight()
+    if problems and not a.ignore_preflight:
+        for x in problems:
+            print("MACHINE PROBLEM: " + x, file=sys.stderr)
+        print("Not planning on a machine in this state: the plan would be built around the fault. "
+              "Fix it, or pass --ignore-preflight.", file=sys.stderr)
+        return 3
     project = Path(a.dir).resolve()
     code = run_plan(write_bootstrap(project, Path(a.goal), a.model))
     if code == 0:
@@ -148,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dir", required=True, help="project directory (created if missing)")
     s.add_argument("--model", default="localmotive/coder")
     s.add_argument("--build", action="store_true", help="carry out the resulting plan straight away")
+    s.add_argument("--ignore-preflight", action="store_true", help="plan even if the machine check finds a fault")
     s.set_defaults(fn=_plan)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
