@@ -6,6 +6,7 @@ stage before it is revised. The person supplies only the goal file.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -303,6 +304,135 @@ def write_tests_plan(project: Path, model: str = "localmotive/coder") -> Path:
     return path
 
 
+# --- changing a program that this pipeline already built ----------------------------------------
+
+_CH_FEASIBILITY = """You are the architect of an existing, working program: SPEC.md describes it, the
+code and its acceptance tests are in this directory, and .localmotive/notes.md holds what earlier
+sessions learned. The owner now asks for a change: the section `## Change request {n}` at the end
+of GOAL.md. Find out what the change needs on this machine and append a section `## Change {n}`
+to `.localmotive/feasibility.md` (keep everything already in that file).
+
+- Read the request, then the parts of SPEC.md and of the source that it touches. First append the
+  heading and the questions you intend to answer (which techniques and formulas, which data the
+  change needs and where it comes from, which third-party code, whether the key API works here,
+  how each new feature can be checked by a script with exact numbers). Answer them one at a time
+  and update the file after each answer.
+- Answer each question with the smallest experiment that settles it, in `.localmotive/scratch/`.
+  At most 20 commands in total.
+- Take the request at full strength: what someone who knows the field means by those words.
+  Do not replace what is asked with an easier approximation.
+- The section ends with `### Decisions for change {n}`: each technique with its exact formula or
+  reference, each dependency with the exact place to fetch it from, and how the result is checked
+  with no person present. Under 120 lines for the section. Do not edit SPEC.md in this session."""
+
+_CH_SPEC = """You are the architect of an existing, working program. The owner asks for a change: the section
+`## Change request {n}` at the end of GOAL.md. `.localmotive/feasibility.md` (section `## Change {n}`)
+holds what was tried and decided. Revise SPEC.md in place so that it describes the program after
+the change. Later sessions, which will not see this conversation, write tests and code from it.
+This session writes; the experiments are done.
+
+- The request is a hard requirement at full strength: specify what someone who knows the field
+  means by those words, complete, on real-world inputs. Whatever `## Out of scope` excluded that
+  the request now asks for comes out of that list.
+- Add the new behaviour to `## Interface` and `## Behaviour` precisely enough that two engineers
+  would produce the same numbers: formulas, conventions, units, defaults, edge cases, and what
+  the machine-readable report says about the new features.
+- Build stages S1 to S{last_stage} are built and stay as they are. Add new stages numbered from
+  S{next_stage}, written as `- S{next_stage} — title: what it adds`, between 2 and 10 of them, the
+  hardest parts cut finest, each small enough for one session of a few hundred lines.
+- Add acceptance criteria numbered from AC-{next_ac}, written as `- AC-{next_ac} [S{next_stage}] — text`,
+  at least two per new stage and at least 12 in all; most must pin the substance with a concrete
+  small input and the exact output values worked out from the formulas.
+- Each new stage must be verifiable when only it and the earlier stages are built; no criterion
+  of a stage may need a later stage.
+- An existing criterion whose expected result the change alters must not stay: delete it from
+  its old stage and write the new expectation as a new criterion in the new stage that makes the
+  alteration. Existing criteria that stay true are left word for word.
+- Keep the required section headings. At most {max_lines} lines."""
+
+_CH_SPEC_REVIEW_ASK = """You are reviewing the revision of a specification of an existing program before any
+code is changed. The owner's request is the last `## Change request` section of GOAL.md. List
+concrete problems in SPEC.md, most serious first, at most 15, numbered: parts of the request that
+are missing, weakened or approximated by something easier; new behaviour left so open that a test
+could not be written from the text; wrong formulas; statements no script could check; old
+acceptance criteria that the new behaviour contradicts but that are still there; new build stages
+that are too large for one session, or that cannot be tested before a later stage exists. Quote
+the passage each point is about. Do not rewrite the spec."""
+
+_CH_PLAN = """The program described by SPEC.md exists and passes its tests up to build stage S{last_stage}.
+SPEC.md now has new stages from S{next_stage} on, and their acceptance tests are written
+(`tests/test_{next_stage:02d}_*.py` and later). Replace the task list in `plan.toml` with the tasks
+that build the new stages; keep the `[project]` table as it is. Each session sees only SPEC.md
+and its own task text, so the text must stand on its own.
+
+- One task per new build stage, in order; split a stage that needs more than about 400 new
+  lines. Task ids start with `c{n}-`, for example `c{n}-s{next_stage}-short-name`.
+- Each task: `id`, `check`, `prompt` (what to build, which SPEC sections define it, which source
+  files it will have to change, which test file to read first, what to leave for later tasks,
+  and the pitfalls you can foresee).
+- Each check builds, then runs that stage's test file and every earlier test file, so nothing
+  regresses, for example `./build.sh && uv run pytest -q -x tests/test_01_a.py tests/test_02_b.py`.
+  The last task's check runs all of them: `./build.sh && uv run pytest -q`.
+- Verify with `localmotive verify plan --dir .` before you stop."""
+
+
+def _change_state(project: Path) -> dict:
+    f = project / ".localmotive" / "change.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def write_change(project: Path, goal: Path, model: str = "localmotive/coder") -> Path:
+    """First planning phase of a change to a program this pipeline built: feasibility, spec revision, review."""
+    state = project / ".localmotive"
+    spec, request = (project / "SPEC.md").read_text(), goal.read_text().strip()
+    goal_md = (project / "GOAL.md").read_text()
+    ch = _change_state(project)
+    if request not in goal_md:                      # otherwise this is a resumed run of the same change
+        ch = {"n": ch.get("n", 1) + 1, "last_stage": max(stage_numbers(spec)),
+              "last_ac": max(int(c[3:]) for c in _criteria(spec)), "spec_lines": spec.count("\n")}
+        (project / "GOAL.md").write_text(goal_md.rstrip() + f"\n\n## Change request {ch['n']}\n\n{request}\n")
+        (state / "change.json").write_text(json.dumps(ch))
+        shutil.copyfile(project / "plan.toml", state / f"plan-before-c{ch['n']}.toml")
+    (state / "environment.md").write_text(probe_environment())
+    n = ch["n"]
+    f = dict(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1, next_ac=ch["last_ac"] + 1,
+             max_lines=ch["spec_lines"] + 450)
+    plan = "\n".join([
+        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", ".localmotive/feasibility.md", "SPEC.md"]\n'
+        'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
+        _task(f"c{n}-feasibility", "localmotive verify change-feasibility --dir .", _CH_FEASIBILITY.format(**f)),
+        _task(f"c{n}-spec", "localmotive verify spec --dir .", _CH_SPEC.format(**f)),
+        _task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
+              (["GOAL.md", ".localmotive/environment.md", "SPEC.md"], _CH_SPEC_REVIEW_ASK)),
+    ])
+    path = state / f"change{n}.toml"
+    path.write_text(plan)
+    return path
+
+
+def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
+    """Second phase of a change: tests for each new stage, review, and the tasks that build them."""
+    ch = _change_state(project)
+    n, spec = ch["n"], (project / "SPEC.md").read_text()
+    parts = [f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["SPEC.md"]\n'
+             'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n']
+    extra = ("\n- This is a change to an existing program: tests/helpers.py and the earlier test files exist. "
+             "If an earlier test file still has a test for a criterion that SPEC.md no longer contains, "
+             "delete that test.")
+    for num, labels in criteria_by_stage(spec).items():
+        if num > ch["last_stage"]:
+            parts.append(_task(f"c{n}-tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
+                               _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + extra))
+    new_files = [f"tests/test_{num:02d}_*.py" for num in stage_numbers(spec) if num > ch["last_stage"]]
+    parts += [_task(f"c{n}-tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
+                    (["SPEC.md", "tests/helpers.py", *new_files], _TESTS_REVIEW_ASK)),
+              _task(f"c{n}-plan", "localmotive verify plan --dir .",
+                    _CH_PLAN.format(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1))]
+    path = project / ".localmotive" / f"change{n}b.toml"
+    path.write_text("\n".join(parts))
+    return path
+
+
 # --- mechanical checks of what the planning sessions produced ---------------------------------
 
 _SECTIONS = ["## Overview", "## Build", "## Interface", "## Behaviour", "## Acceptance criteria",
@@ -332,6 +462,17 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             bad.append("feasibility.md has no `## Decisions` section yet")
         if len(text) < 600:
             bad.append("feasibility.md is too short to record what was tried and decided")
+    elif kind == "change-feasibility":
+        ch = _change_state(project)
+        f = project / ".localmotive" / "feasibility.md"
+        text = f.read_text() if f.exists() else ""
+        part = text.split(f"## Change {ch.get('n')}", 1)
+        if len(part) < 2:
+            return [f"feasibility.md has no section `## Change {ch.get('n')}` yet"]
+        if f"### Decisions for change {ch.get('n')}" not in part[1]:
+            bad.append(f"the section has no `### Decisions for change {ch.get('n')}` yet")
+        if len(part[1]) < 600:
+            bad.append("the section is too short to record what was tried and decided")
     elif kind == "spec":
         f = project / "SPEC.md"
         if not f.exists():
@@ -339,8 +480,10 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         text = f.read_text()
         if len(text) < 3000:
             bad.append(f"SPEC.md is only {len(text)} characters; it cannot be precise enough")
-        if text.count("\n") > 650:
-            bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is 600")
+        ch = _change_state(project)
+        limit = ch["spec_lines"] + 450 if ch else 600
+        if text.count("\n") > limit + 50:
+            bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is {limit}")
         bad += [f"SPEC.md lacks the section heading `{h}`" for h in _SECTIONS if h not in text]
         stages, by_stage = stage_numbers(text), criteria_by_stage(text)
         if len(stages) < 6:
@@ -355,6 +498,21 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         loose = criteria_by_stage(text).get(0, [])
         if loose:
             bad.append("these criteria do not name their build stage as `AC-n [Sk]`: " + ", ".join(loose[:12]))
+        if ch:
+            gone = [f"S{k}" for k in range(1, ch["last_stage"] + 1) if k not in stages]
+            if gone:
+                bad.append("build stages that are already built have disappeared from Build stages: " + ", ".join(gone))
+            fresh = [k for k in stages if k > ch["last_stage"]]
+            if not 2 <= len(fresh) <= 10:
+                bad.append(f"the change needs 2 to 10 new build stages numbered from S{ch['last_stage'] + 1}; "
+                           f"found {len(fresh)}")
+            thin = [f"S{k}" for k in fresh if len(by_stage.get(k, [])) < 2]
+            if thin:
+                bad.append("each new stage needs at least two acceptance criteria; too few for: " + ", ".join(thin))
+            new_acs = sum(len(by_stage.get(k, [])) for k in fresh)
+            if new_acs < 12:
+                bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least 12 are needed "
+                           "to pin the change down")
         if len(_criteria(text)) < 12:
             bad.append(f"only {len(_criteria(text))} acceptance criteria labelled `AC-n`; the program "
                        "cannot be pinned down by so few")
@@ -393,6 +551,12 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         missing = [c for c in _criteria(spec) if not re.search(rf"\b{c}\b", written)]
         if missing:
             bad.append("no test names these acceptance criteria in its docstring: " + ", ".join(missing))
+        known = set(_criteria(spec))
+        for f in sorted((project / "tests").glob("test_*.py")):
+            stale = sorted(set(re.findall(r"\bAC-\d+\b", f.read_text(errors="replace"))) - known)
+            if stale and known:
+                bad.append(f"tests/{f.name} names criteria that SPEC.md does not contain (delete or rewrite "
+                           "those tests): " + ", ".join(stale))
         if not (project / "pyproject.toml").exists():
             bad.append("pyproject.toml is missing, so `uv run pytest` cannot work")
         code, out, err = run(["uv", "run", "pytest", "--collect-only", "-q"], project, 300, "8G")
@@ -411,7 +575,15 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if root != project.resolve():
             bad.append('[project] dir must be "." relative to the plan file' if plan == "plan.toml" else
                        "[project] dir no longer points at the project")
-        if not replaced and not 4 <= len(tasks) <= 30:
+        ch = _change_state(project) if plan == "plan.toml" else {}
+        if ch and not replaced:
+            wrong = [t.id for t in tasks if not t.id.startswith(f"c{ch['n']}-")]
+            if wrong:
+                bad.append(f"every task id must start with `c{ch['n']}-` (the earlier tasks are done and must "
+                           "not be listed): " + ", ".join(wrong[:8]))
+            if not 2 <= len(tasks) <= 30:
+                bad.append(f"{len(tasks)} tasks; expected one per new build stage")
+        elif not replaced and not 4 <= len(tasks) <= 30:
             bad.append(f"{len(tasks)} tasks; expected between 6 and 20")
         covered = " ".join(t.check for t in tasks)
         for t in tasks:

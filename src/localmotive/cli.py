@@ -85,9 +85,18 @@ def _plan(a) -> int:
               "Fix it, or pass --ignore-preflight.", file=sys.stderr)
         return 3
     project = Path(a.dir).resolve()
-    code = run_plan(write_bootstrap(project, Path(a.goal), a.model))
-    if code == 0:
-        code = run_plan(write_tests_plan(project, a.model))
+    if a.extend:
+        from .planner import write_change, write_change_tests
+        if not (project / "SPEC.md").exists() or not (project / "plan.toml").exists():
+            print("--extend needs a project that `localmotive plan` already built", file=sys.stderr)
+            return 2
+        code = run_plan(write_change(project, Path(a.goal), a.model))
+        if code == 0:
+            code = run_plan(write_change_tests(project, a.model))
+    else:
+        code = run_plan(write_bootstrap(project, Path(a.goal), a.model))
+        if code == 0:
+            code = run_plan(write_tests_plan(project, a.model))
     if code == 0 and a.build:
         code = run_plan(project / "plan.toml")
     return code
@@ -155,11 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dir", required=True, help="project directory (created if missing)")
     s.add_argument("--model", default="localmotive/coder")
     s.add_argument("--build", action="store_true", help="carry out the resulting plan straight away")
+    s.add_argument("--extend", action="store_true",
+                   help="GOAL is a change request for a project this command already built in --dir")
     s.add_argument("--ignore-preflight", action="store_true", help="plan even if the machine check finds a fault")
     s.set_defaults(fn=_plan)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["feasibility", "spec", "helpers", "tests", "plan"])
+    s.add_argument("kind", choices=["feasibility", "change-feasibility", "spec", "helpers", "tests", "plan"])
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")
     s.add_argument("--stage", type=int, help="with `tests`: check one build stage's test file only")

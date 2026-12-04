@@ -157,3 +157,27 @@ def test_race_does_not_wait_forever_for_slow_lanes(tmp_path, monkeypatch):
     t0 = time.monotonic()
     assert run_plan(proj / "plan.toml", pi_bin=str(agent), log=lines.append) == 1     # nobody did the task
     assert time.monotonic() - t0 < 30 and any("not waiting for 1 slower lane" in x for x in lines), lines
+
+
+def test_change_request_plans_only_new_stages(tmp_path):
+    from localmotive.planner import write_change, write_change_tests
+    (tmp_path / ".localmotive").mkdir()
+    spec = "\n".join(["## Overview", "x" * 3000, "## Build", "setup.sh build.sh", "## Interface", "## Behaviour",
+                      "## Acceptance criteria"] + [f"- AC-{i} [S{(i - 1) // 2 + 1}] — old {i}" for i in range(1, 13)]
+                     + ["## Build stages"] + [f"- S{k} — t{k}: adds" for k in range(1, 7)] + ["## Out of scope", "- pbr"])
+    (tmp_path / "SPEC.md").write_text(spec)
+    (tmp_path / "GOAL.md").write_text("A viewer.\n")
+    (tmp_path / "plan.toml").write_text('[project]\ndir = "."\n')
+    goal = tmp_path / "change.txt"
+    goal.write_text("Add PBR.")
+    first = write_change(tmp_path, goal)
+    assert [t.id for t in load_plan(first)[2]] == ["c2-feasibility", "c2-spec", "c2-spec-review"]
+    assert "## Change request 2\n\nAdd PBR." in (tmp_path / "GOAL.md").read_text()
+    assert write_change(tmp_path, goal) == first                       # resumed: same change number
+    assert any("2 to 10 new build stages" in b for b in verify("spec", tmp_path))
+    new = spec.replace("## Build stages", "\n".join(f"- AC-{i} [S{7 + (i - 13) // 6}] — new {i}" for i in range(13, 25))
+                       + "\n## Build stages").replace("## Out of scope", "- S7 — a: adds\n- S8 — b: adds\n## Out of scope")
+    (tmp_path / "SPEC.md").write_text(new)
+    assert verify("spec", tmp_path) == []
+    ids = [t.id for t in load_plan(write_change_tests(tmp_path))[2]]
+    assert ids == ["c2-tests-s7", "c2-tests-s8", "c2-tests-review", "c2-plan"]
