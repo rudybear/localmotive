@@ -86,11 +86,13 @@ def _plan(a) -> int:
         return 3
     project = Path(a.dir).resolve()
     if a.extend:
-        from .planner import write_change, write_change_tests
+        from .planner import write_change, write_change_spec, write_change_tests
         if not (project / "SPEC.md").exists() or not (project / "plan.toml").exists():
             print("--extend needs a project that `localmotive plan` already built", file=sys.stderr)
             return 2
         code = run_plan(write_change(project, Path(a.goal), a.model))
+        if code == 0:
+            code = run_plan(write_change_spec(project, a.model))
         if code == 0:
             code = run_plan(write_change_tests(project, a.model))
     else:
@@ -170,10 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=_plan)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "spec", "helpers", "tests", "plan"])
+    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan"])
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")
-    s.add_argument("--stage", type=int, help="with `tests`: check one build stage's test file only")
+    s.add_argument("--stage", type=int, help="with `tests` or `spec-stage`: the build stage to check")
     s.add_argument("--replaced", help="a task id that must have been replaced by smaller tasks")
     s.set_defaults(fn=_verify)
 

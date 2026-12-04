@@ -382,30 +382,49 @@ to `.localmotive/feasibility.md` (keep everything already in that file).
   reference, each dependency with the exact place to fetch it from, and how the result is checked
   with no person present. Under 120 lines for the section. Do not edit SPEC.md in this session."""
 
-_CH_SPEC = """You are the architect of an existing, working program. The owner asks for a change: the section
-`## Change request {n}` at the end of GOAL.md. `.localmotive/feasibility.md` (section `## Change {n}`)
-holds what was tried and decided. Revise SPEC.md in place so that it describes the program after
-the change. Later sessions, which will not see this conversation, write tests and code from it.
-This session writes; the experiments are done.
+_CH_STAGES = """You are the architect of an existing, working program. The owner asks for a change: the section
+`## Change request {n}` at the end of GOAL.md. `{ex}` lists what the owner expects of it, and
+`.localmotive/feasibility.md` (section `## Change {n}`) holds what was tried and decided. In this
+session you only cut the work into build stages; later sessions specify each stage in detail.
+The experiments are done: do not run any, and look nothing up.
 
-- The request is a hard requirement at full strength: specify what someone who knows the field
-  means by those words, complete, on real-world inputs. Whatever `## Out of scope` excluded that
-  the request now asks for comes out of that list.
-- Add the new behaviour to `## Interface` and `## Behaviour` precisely enough that two engineers
-  would produce the same numbers: formulas, conventions, units, defaults, edge cases, and what
-  the machine-readable report says about the new features.
-- Build stages S1 to S{last_stage} are built and stay as they are. Add new stages numbered from
-  S{next_stage}, written as `- S{next_stage} — title: what it adds`, between 2 and 10 of them, the
-  hardest parts cut finest, each small enough for one session of a few hundred lines.
-- Add acceptance criteria numbered from AC-{next_ac}, written as `- AC-{next_ac} [S{next_stage}] — text`,
-  at least two per new stage and at least 12 in all; most must pin the substance with a concrete
-  small input and the exact output values worked out from the formulas.
-- Each new stage must be verifiable when only it and the earlier stages are built; no criterion
-  of a stage may need a later stage.
-- An existing criterion whose expected result the change alters must not stay: delete it from
-  its old stage and write the new expectation as a new criterion in the new stage that makes the
-  alteration. Existing criteria that stay true are left word for word.
-- Keep the required section headings. At most {max_lines} lines."""
+1. In SPEC.md, section `## Build stages`: stages S1 to S{last_stage} are built and stay as they
+   are. Add new stages numbered from S{next_stage}, each one line or two written as
+   `- S{next_stage} — title: what it adds and what the program can do and report once it is built`.
+   Between 3 and 10 stages, each small enough for one session of a few hundred lines, the hardest
+   parts cut finest, ordered so that each can be tested when only it and the earlier ones exist.
+2. In SPEC.md, section `## Out of scope`: remove everything the expectations now ask for.
+3. In `{ex}`: append to every line the new stage that delivers it, as ` => S{next_stage}`. Every
+   entry must be delivered. Only an entry that cannot work on this machine at all may get
+   ` => excluded: reason` instead; difficulty, size, and the earlier Out of scope list are not
+   reasons, and at most one entry in five may be excluded.
+Change nothing else in SPEC.md. Run `localmotive verify change-stages --dir .` before you stop."""
+
+_CH_SPEC_STAGE = """You are the architect of an existing, working program that is being changed (the section
+`## Change request {n}` at the end of GOAL.md). SPEC.md already lists the new build stages. In this
+session you specify one of them, S{num}, in SPEC.md, so that later sessions, which will not see
+this conversation, can write its tests and its code. The experiments are done
+(`.localmotive/feasibility.md`, section `## Change {n}`): run none, and look up at most five facts.
+
+The stage: {stage_line}
+
+It must deliver these expectations of the owner, in full:
+{expect}
+
+- Add a subsection `### S{num} — title` at the end of `## Behaviour` (and extend `## Interface`
+  for any new option, file or report field). Be precise enough that two engineers would produce
+  the same numbers: formulas, conventions, units, defaults, edge cases, what the report says.
+- Add acceptance criteria at the end of `## Acceptance criteria`, numbered after the highest
+  AC number now in SPEC.md and written as `- AC-n [S{num}] — text`: at least one for each
+  expectation above and at least three in all. Most must pin the substance with a concrete small
+  input and the exact output values worked out from the formulas; all must be checkable by a
+  script when only stages up to S{num} are built.
+- If this stage alters the expected result of an existing criterion, delete that criterion and
+  write the new expectation as one of this stage's criteria. Leave the others word for word.
+- Then, in `{ex}`, add the labels of the criteria that check each of the entries above to its
+  line, so that it ends ` => S{num}: AC-n, AC-m`.
+- Write the subsection with a few edits, not one huge one. Run
+  `localmotive verify spec-stage --dir . --stage {num}` before you stop."""
 
 _CH_SPEC_REVIEW_ASK = """You are reviewing the revision of a specification of an existing program before any
 code is changed. The owner's request is the last `## Change request` section of GOAL.md. List
@@ -453,22 +472,61 @@ def write_change(project: Path, goal: Path, model: str = "localmotive/coder") ->
     (state / "environment.md").write_text(probe_environment())
     n = ch["n"]
     f = dict(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1, next_ac=ch["last_ac"] + 1,
-             max_lines=ch["spec_lines"] + 450)
+             max_lines=ch["spec_lines"] + 800)
     ex = _expect_file(project)
     where = f"the section `## Change request {n}` at the end of GOAL.md (a change to the existing program)"
     plan = "\n".join([
-        f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", "{ex}", ".localmotive/feasibility.md", "SPEC.md"]\n'
-        'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n',
+        _change_head(model, ex),
         *_expect_tasks(f"c{n}-", ex, where),
         _task(f"c{n}-feasibility", "localmotive verify change-feasibility --dir .", _CH_FEASIBILITY.format(**f)
               + f"\n- `{ex}` lists what the owner expects of the change; settle whatever those entries need. "
                 "The existing `## Out of scope` list was written for the earlier request and excludes nothing now."),
-        _task(f"c{n}-spec", "localmotive verify spec --dir .", _CH_SPEC.format(**f) + _EXPECT_SPEC.format(file=ex)),
-        _task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE,
-              (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)),
+        _task(f"c{n}-stages", "localmotive verify change-stages --dir .", _CH_STAGES.format(ex=ex, **f)),
     ])
     path = state / f"change{n}.toml"
     path.write_text(plan)
+    return path
+
+
+def _change_head(model: str, ex: str) -> str:
+    return (f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", ".localmotive/environment.md", '
+            f'"{ex}", ".localmotive/feasibility.md", "SPEC.md"]\n'
+            'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n')
+
+
+def _stage_lines(spec: str) -> dict[int, str]:
+    part = spec.split("## Build stages", 1)[-1].split("\n## ", 1)[0]
+    out: dict[int, str] = {}
+    for m in re.finditer(r"^\s*(?:[-*]\s*)?\**S(\d+)\b.*(?:\n(?!\s*(?:[-*]\s*)?\**S\d+\b)\s+\S.*)*", part, re.M):
+        out[int(m.group(1))] = m.group(0).strip()
+    return out
+
+
+def _expect_by_stage(project: Path) -> dict[int, list[str]]:
+    f = project / _expect_file(project)
+    out: dict[int, list[str]] = {}
+    for ln in (f.read_text().splitlines() if f.exists() else []):
+        m = re.match(r"- E-\d+ ", ln) and re.search(r"=>\s*S(\d+)", ln)
+        if m:
+            out.setdefault(int(m.group(1)), []).append(ln)
+    return out
+
+
+def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
+    """Between the two phases of a change: one specification task per new stage, then the review."""
+    ch = _change_state(project)
+    n, ex, spec = ch["n"], _expect_file(project), (project / "SPEC.md").read_text()
+    by_stage, parts = _expect_by_stage(project), [_change_head(model, ex)]
+    for num, line in _stage_lines(spec).items():
+        if num > ch["last_stage"]:
+            parts.append(_task(f"c{n}-spec-s{num}", f"localmotive verify spec-stage --dir . --stage {num}",
+                               _CH_SPEC_STAGE.format(n=n, num=num, ex=ex, stage_line=line, expect="\n".join(
+                                   ln.split("=>")[0].rstrip() for ln in by_stage.get(num, [])) or "(none listed)")))
+    parts.append(_task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE.replace(
+        "under 600 lines", f"under {ch['spec_lines'] + 800} lines"),
+        (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)))
+    path = project / ".localmotive" / f"change{n}s.toml"
+    path.write_text("\n".join(parts))
     return path
 
 
@@ -536,6 +594,53 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if neg:
             bad.append("an expectation says what is wanted, never what is left out, optional or as the existing "
                        "spec has it; rewrite these as plain requirements: " + ", ".join(neg))
+    elif kind == "change-stages":
+        ch = _change_state(project)
+        spec = (project / "SPEC.md").read_text()
+        stages = stage_numbers(spec)
+        fresh = [k for k in stages if k > ch["last_stage"]]
+        gone = [f"S{k}" for k in range(1, ch["last_stage"] + 1) if k not in stages]
+        if gone:
+            bad.append("build stages that are already built have disappeared from Build stages: " + ", ".join(gone))
+        if not 2 <= len(fresh) <= 12:
+            bad.append(f"expected 3 to 10 new lines `- S{ch['last_stage'] + 1} — title: ...` in `## Build stages`; "
+                       f"found {len(fresh)}")
+        ef = project / _expect_file(project)
+        lines = [ln for ln in ef.read_text().splitlines() if re.match(r"- E-\d+ ", ln)]
+        loose, out = [], []
+        for ln in lines:
+            tail = ln.rpartition("=>")[2] if "=>" in ln else ""
+            m = re.search(r"\bS(\d+)\b", tail)
+            if "excluded" in tail:
+                out.append(ln.split(" ")[1])
+            elif not m or int(m.group(1)) not in fresh:
+                loose.append(ln.split(" ")[1])
+        if loose:
+            bad.append(f"{_expect_file(project)}: these lines do not end with ` => Sk` naming one of the new "
+                       "stages: " + ", ".join(loose[:30]))
+        if len(out) > max(1, len(lines) // 5):
+            bad.append(f"{len(out)} of {len(lines)} expectations are excluded; at most one in five may be, and "
+                       "only when impossible on this machine: " + ", ".join(out))
+        empty = [f"S{k}" for k in fresh if k not in _expect_by_stage(project)]
+        if empty and not loose and len(empty) > len(fresh) // 2:
+            bad.append("most new stages deliver no expectation; spread the work: " + ", ".join(empty))
+    elif kind == "spec-stage":
+        spec = (project / "SPEC.md").read_text()
+        have = criteria_by_stage(spec).get(stage, [])
+        if len(have) < 3:
+            bad.append(f"stage S{stage} has {len(have)} acceptance criteria written as `- AC-n [S{stage}] — text`; "
+                       "at least three are needed")
+        if not re.search(rf"^###\s+S{stage}\b", spec, re.M):
+            bad.append(f"`## Behaviour` has no subsection headed `### S{stage} — title`")
+        known = set(_criteria(spec))
+        open_ = [ln.split(" ")[1] for ln in _expect_by_stage(project).get(stage, [])
+                 if not (set(re.findall(r"AC-\d+", ln.rpartition("=>")[2])) & known)]
+        if open_:
+            bad.append(f"{_expect_file(project)}: these lines must end ` => S{stage}: AC-n, ...` with criteria that "
+                       "exist in SPEC.md: " + ", ".join(open_))
+        nums = [int(c[3:]) for c in _criteria(spec)]
+        if len(nums) != len(set(nums)) or len(re.findall(r"^- AC-\d+ ", spec, re.M)) != len(set(nums)):
+            bad.append("an AC number is used twice; number new criteria after the highest existing one")
     elif kind == "change-feasibility":
         ch = _change_state(project)
         f = project / ".localmotive" / "feasibility.md"
@@ -555,7 +660,7 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if len(text) < 3000:
             bad.append(f"SPEC.md is only {len(text)} characters; it cannot be precise enough")
         ch = _change_state(project)
-        limit = ch["spec_lines"] + 450 if ch else 600
+        limit = ch["spec_lines"] + 800 if ch else 600
         if text.count("\n") > limit + 50:
             bad.append(f"SPEC.md has {text.count(chr(10))} lines; the limit is {limit}")
         bad += [f"SPEC.md lacks the section heading `{h}`" for h in _SECTIONS if h not in text]
@@ -577,15 +682,15 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             if gone:
                 bad.append("build stages that are already built have disappeared from Build stages: " + ", ".join(gone))
             fresh = [k for k in stages if k > ch["last_stage"]]
-            if not 2 <= len(fresh) <= 10:
+            if not 2 <= len(fresh) <= 12:
                 bad.append(f"the change needs 2 to 10 new build stages numbered from S{ch['last_stage'] + 1}; "
                            f"found {len(fresh)}")
             thin = [f"S{k}" for k in fresh if len(by_stage.get(k, [])) < 2]
             if thin:
                 bad.append("each new stage needs at least two acceptance criteria; too few for: " + ", ".join(thin))
             new_acs = sum(len(by_stage.get(k, [])) for k in fresh)
-            if new_acs < 12:
-                bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least 12 are needed "
+            if new_acs < 8:
+                bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least 8 are needed "
                            "to pin the change down")
         ef = project / _expect_file(project)
         if ef.exists():

@@ -171,7 +171,7 @@ def test_change_request_plans_only_new_stages(tmp_path):
     goal = tmp_path / "change.txt"
     goal.write_text("Add PBR.")
     first = write_change(tmp_path, goal)
-    assert [t.id for t in load_plan(first)[2]] == ["c2-expectations", "c2-expectations-review", "c2-feasibility", "c2-spec", "c2-spec-review"]
+    assert [t.id for t in load_plan(first)[2]] == ["c2-expectations", "c2-expectations-review", "c2-feasibility", "c2-stages"]
     assert "## Change request 2\n\nAdd PBR." in (tmp_path / "GOAL.md").read_text()
     assert write_change(tmp_path, goal) == first                       # resumed: same change number
     assert any("2 to 10 new build stages" in b for b in verify("spec", tmp_path))
@@ -185,7 +185,16 @@ def test_change_request_plans_only_new_stages(tmp_path):
     assert any("E-1, E-2" in b for b in verify("spec", tmp_path))
     ex.write_text("".join(f"- E-{i} — thing {i} => " + ("excluded: hard\n" if i < 5 else "AC-13\n") for i in range(1, 13)))
     assert any("4 of 12" in b for b in verify("spec", tmp_path))
-    ex.write_text("".join(f"- E-{i} — thing {i} => AC-{12 + i}\n" for i in range(1, 13)))
+    ex.write_text("".join(f"- E-{i} — thing {i} => S{7 + i % 2}\n" for i in range(1, 13)))
+    assert verify("change-stages", tmp_path) == []
+    from localmotive.planner import write_change_spec
+    tasks = load_plan(write_change_spec(tmp_path))[2]
+    assert [t.id for t in tasks] == ["c2-spec-s7", "c2-spec-s8", "c2-spec-review"]
+    assert "E-2 — thing 2" in tasks[0].prompt and "E-1 — thing 1" in tasks[1].prompt and "- S8 — b" in tasks[1].prompt
+    assert any("### S7" in b for b in verify("spec-stage", tmp_path, stage=7))
+    ex.write_text("".join(f"- E-{i} — thing {i} => S{7 + i % 2}: AC-{12 + i}\n" for i in range(1, 13)))
+    (tmp_path / "SPEC.md").write_text(new.replace("## Acceptance criteria", "### S7 — a\n## Acceptance criteria"))
+    assert verify("spec-stage", tmp_path, stage=7) == []
     assert verify("spec", tmp_path) == []
     ids = [t.id for t in load_plan(write_change_tests(tmp_path))[2]]
     assert ids == ["c2-tests-s7", "c2-tests-s8", "c2-tests-review", "c2-plan"]
