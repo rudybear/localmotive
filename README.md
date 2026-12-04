@@ -177,6 +177,19 @@ stopped it at some point, and each now has a fix that is on by default:
 - a half-written program looped and took 88 GB of memory (fix: memory-limited scopes and time
   limits on every shell command).
 
+With those fixes in place both projects were rebuilt from spec and tests alone, unattended,
+by three different open-weights models (one run each, so read it as a smoke test, not a ranking):
+
+| Model | Job queue | Language | Notes |
+|---|---|---|---|
+| A | 39 of 39, 20 min | 134 of 134, 43 min | one task needed a second attempt |
+| B | 39 of 39, 6 min | 134 of 134, 26 min | same task needed a second attempt |
+| C (fastest generator, small context) | 39 of 39, 8 min | stopped at task 3 of 9 | left a syntax error on all three attempts |
+
+Most of the gap between A and B was time spent waiting on hung commands, not model speed;
+that is what the time limits are for. Fan-out across two machines was also tried: it works,
+and a machine serving a large, wordy model takes a correspondingly small share of the items.
+
 What did not help: the generated project outline (`map = true`) made no measurable difference
 in one with/without comparison, so it is off by default. The script compiler saved little
 here, because test output was already short; the token cost of these runs was dominated by
