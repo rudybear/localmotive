@@ -423,8 +423,16 @@ It must deliver these expectations of the owner, in full:
   write the new expectation as one of this stage's criteria. Leave the others word for word.
 - Then, in `{ex}`, add the labels of the criteria that check each of the entries above to its
   line, so that it ends ` => S{num}: AC-n, AC-m`.
-- Write the subsection with a few edits, not one huge one. Run
-  `localmotive verify spec-stage --dir . --stage {num}` before you stop."""
+- Write first. Your first tool calls are the edits to SPEC.md: the subsection, then the
+  criteria, then the labels, in several edits rather than one huge one. Sessions that began by
+  checking numbers ran out of room before writing anything. If `.localmotive/handoff.md`
+  describes text that was planned but not written, write that text now.
+- Expected values in criteria must be ones you can derive by hand from the formulas: special
+  cases with a closed form (a constant input, a factor of 0 or 1, a single texel, an axis-aligned
+  direction), exact structural facts (sizes, counts, fields), and properties (bounds, symmetry,
+  monotonic change, equality or a stated difference between two runs). Do not put in a number
+  that needs a program to compute, and do not write programs in this session.
+- Run `localmotive verify spec-stage --dir . --stage {num}` before you stop."""
 
 _CH_SPEC_REVIEW_ASK = """You are reviewing the revision of a specification of an existing program before any
 code is changed. The owner's request is the last `## Change request` section of GOAL.md. List
