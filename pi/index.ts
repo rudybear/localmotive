@@ -166,6 +166,8 @@ export default async function (pi: ExtensionAPI) {
   let toolCalls = 0;
   let blocked = 0;
   let handoff = 0; // 0 = working; otherwise the tool-call count at which the handoff was requested
+  let projectEdits = 0; // calls that changed a project file (not the agent's own notes)
+  let nudged = false;
   const HANDOFF_FILE = ".localmotive/handoff.md";
   const changesFiles = (name: string, input: any) =>
     name === "edit" || name === "write" ||
@@ -202,6 +204,7 @@ export default async function (pi: ExtensionAPI) {
     }
     if (changesFiles(e.toolName, e.input)) {
       seen.clear();
+      if (!/\.localmotive\//.test(JSON.stringify(e.input ?? {}))) projectEdits++;
       return;
     }
     const sig = e.toolName + JSON.stringify(e.input);
@@ -223,6 +226,22 @@ export default async function (pi: ExtensionAPI) {
     if (!GUARDS || handoff) return;
     const used = ctx.getContextUsage()?.tokens ?? 0;
     if (used > WORK_CONTEXT * 0.85) askForHandoff(`the conversation has grown to ${used} tokens`);
+    else if (!nudged && projectEdits === 0 && used > WORK_CONTEXT * 0.5 && process.env.LOCALMOTIVE_CHECK) {
+      // Reading until the room is gone, then leaving a fine note and no work, is the commonest way a
+      // session on a large code base fails.
+      nudged = true;
+      try {
+        pi.sendUserMessage(
+          `You have used half of this session's room and have not changed a single project file. Reading and ` +
+            `analysis are not progress; a session that ends that way has done nothing. Make your first edit to ` +
+            `the code in your next call. From here on read only the lines you are about to change (grep for ` +
+            `the place, then read a short range), build early, and fix what the build or the check reports.`,
+          { deliverAs: "steer" },
+        );
+      } catch {
+        /* not streaming */
+      }
+    }
   });
 
   // ---- output digests ----------------------------------------------------------------------

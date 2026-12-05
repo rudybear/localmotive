@@ -443,6 +443,7 @@ class _Run:
         # A check that passes before any work measures nothing about this task (groundwork steps, loose
         # checks): then an unchanged tree is not accepted, except on the last attempt.
         prepass = not task.free_tests and not dirty and self.check(task)[0]
+        before_print = ""
         for attempt in range(1, task.attempts + 1):
             self.base_print = _fingerprint(self.root) if prepass and attempt < task.attempts else ""
             prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + rules.format(check=task.check)
@@ -460,11 +461,21 @@ class _Run:
                            "reviewer can be wrong: check each point against the files, act on the ones that "
                            f"hold, and ignore the rest.\n```\n{review[:9500]}\n```")
             note = self.state / "handoff.md"
-            if attempt == 1 and not leftover:
+            mine = note.exists() and task.id in note.read_text()[:400]     # left by an earlier run of this task
+            if attempt == 1 and not leftover and not mine:
                 note.unlink(missing_ok=True)
-            if note.exists():
+            idle = (attempt > 1 and bool(before_print) and before_print == _fingerprint(self.root)) or (
+                attempt == 1 and mine and not dirty)
+            if note.exists() and idle:
+                prompt += ("\n\nThe previous session on this task used its whole budget on reading and analysis "
+                           "and changed no file. Do not repeat that: its note below is your analysis. Trust it, "
+                           "make your first edit within your first five tool calls, read only the lines you are "
+                           "about to change, and build early so that errors correct the note where it is wrong."
+                           f"\n```\n{note.read_text()[:7000]}\n```")
+            elif note.exists():
                 prompt += ("\n\nNote left by the previous session on this task (it may be wrong; verify before "
                            f"relying on it):\n```\n{note.read_text()[-3000:]}\n```")
+            before_print = _fingerprint(self.root)
             if attempt > 1 or leftover:
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
