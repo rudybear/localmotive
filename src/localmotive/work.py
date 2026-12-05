@@ -30,6 +30,7 @@ Plan file (TOML):
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -162,6 +163,29 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
     return root, proj, tasks
 
 
+_NO_CHANGE = ("The check passes, but no file was changed, and this check already passed before the task "
+              "began: it does not measure this task. Build what the task text describes.")
+
+
+def _fingerprint(root: Path) -> str:
+    """A hash of the project's own files, to tell whether a session changed anything."""
+    skip = {".git", ".localmotive", "build", ".venv", "target", "__pycache__", "third_party", ".pytest_cache",
+            "node_modules"}
+    h = hashlib.sha1()
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        for name in sorted(files):
+            f = Path(dirpath) / name
+            if name in ("plan.toml", "out.png", "report.json") or name.endswith(".lock"):
+                continue
+            try:
+                if f.stat().st_size < 4_000_000:
+                    h.update(str(f.relative_to(root)).encode() + b"\0" + hashlib.sha1(f.read_bytes()).digest())
+            except OSError:
+                pass
+    return h.hexdigest()
+
+
 _AUDIT = """You audit one step of a software build. You get the task that was given to a programmer and
 the diff of what they changed. The automatic tests for the step pass. Decide whether the changes
 really build what the task describes, or whether the tests pass because the program only reports,
@@ -277,6 +301,7 @@ class _Run:
         self.pi = pi_bin or shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi")
         self.state = self.root / ".localmotive"
         self.state.mkdir(exist_ok=True)
+        self.base_print = ""
         self.journal = self.state / "work.jsonl"
         self.model = self.proj.get("model", "localmotive/coder")
         self.mem = self.proj.get("memory_max", "8G") or None
@@ -332,7 +357,7 @@ class _Run:
 
         def lap(model: str, cwd: Path) -> tuple[bool, str]:
             self.session(task, prompt, cwd, model, stop)
-            return (False, "") if stop.is_set() else self.check(task, cwd)
+            return (False, "") if stop.is_set() else self.checked(task, cwd)
 
         main_out, winner = "", None
         t0 = time.monotonic()
@@ -377,11 +402,19 @@ class _Run:
         self.last_winner = model
         return self.check(task)
 
+    def checked(self, task: Task, cwd: Path | None = None) -> tuple[bool, str]:
+        """The check, plus: when it already passed before the task began, a tree with no change is not a pass."""
+        ok, out = self.check(task, cwd)
+        if ok and self.base_print and _fingerprint(cwd or self.root) == self.base_print:
+            return False, _NO_CHANGE
+        return ok, out
+
     def audit(self, task: Task) -> str:
         """After the check passes: does the change build what the task asks, or only satisfy the tests?
         Returns what is missing, or '' when the work stands (or nobody could judge)."""
         _git(self.root, "add", "-A", "-N", "--", ".", ":!.localmotive")
-        diff = subprocess.run(["git", "diff", "HEAD", "--", ".", ":!.localmotive", ":!*.lock", ":!third_party"],
+        diff = subprocess.run(["git", "diff", "HEAD", "--", ".", ":!.localmotive", ":!*.lock", ":!third_party",
+                               f":!{os.path.relpath(self.path, self.root)}"],
                               cwd=self.root, capture_output=True, text=True, errors="replace").stdout
         if not diff.strip():
             return ""
@@ -407,9 +440,17 @@ class _Run:
         review = _critique(self.root, task, self.log) if task.critique else ""
         rules = _RULES if not task.free_tests else _RULES.replace(
             "- Do not change, delete or skip existing tests to make them pass. Fix the code.\n", "")
-        # A task whose check already passes (resumed run) still gets one attempt: checks can be loose.
+        # A check that passes before any work measures nothing about this task (groundwork steps, loose
+        # checks): then an unchanged tree is not accepted, except on the last attempt.
+        prepass = not task.free_tests and not dirty and self.check(task)[0]
         for attempt in range(1, task.attempts + 1):
+            self.base_print = _fingerprint(self.root) if prepass and attempt < task.attempts else ""
             prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + rules.format(check=task.check)
+            if prepass:
+                prompt += ("\n\nThe check for this task already passes before any work: it only guards against "
+                           "breaking what exists. The task is done when the code contains what the task text "
+                           "describes; a reviewer compares your changes with that text. If, after reading the "
+                           "code, everything described is truly there already, say where each part is.")
             if self.proj.get("rules") and not task.free_tests:
                 prompt += "\n" + self.proj["rules"].strip()
             if extra:
@@ -435,7 +476,7 @@ class _Run:
                 ok, out = self.race(task, prompt, others)
             else:
                 self.session(task, prompt)
-                ok, out = self.check(task)
+                ok, out = self.checked(task)
             if ok and not task.free_tests and attempt < task.attempts and self.proj.get("audit", True):
                 missing = self.audit(task)
                 if missing:
