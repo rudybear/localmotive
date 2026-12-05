@@ -570,6 +570,11 @@ class _Run:
         return ok
 
 
+def _passed(check_output: str) -> int:
+    m = re.findall(r"(\d+) passed", check_output or "")
+    return int(m[-1]) if m else 0
+
+
 def _task_block(plan: str, task_id: str) -> tuple[int, int, str]:
     """(start, end, text) of the `[[task]]` entry with this id in the plan text."""
     starts = [m.start() for m in re.finditer(r"^\[\[task\]\]", plan, re.M)] + [len(plan)]
@@ -607,6 +612,22 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         t0 = time.monotonic()
         run.last_winner = run.model
         ok, out, attempt = run.attempt_task(task)
+        # A large step that is visibly converging gets further rounds: its work stays in the files, and
+        # stopping would only make a person restart the same command.
+        best = _passed(out)
+        for _ in range(int(proj.get("extra_rounds", 3))):
+            if ok or task.free_tests:
+                break
+            before = _fingerprint(root)
+            log(f"[{task.id}] not passing yet ({best} tests pass); another round on the work so far")
+            ok, out, more = run.attempt_task(task)
+            attempt += more
+            now = _passed(out)
+            if not ok and now <= best and _fingerprint(root) == before:
+                break
+            if not ok and now < best:
+                break
+            best = max(best, now)
         how = ""
         if not ok and recover and not task.free_tests:
             if run.dispute(task, out):
