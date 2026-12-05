@@ -795,7 +795,8 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             for ref in re.findall(r"tests/[\w./-]+\.py", t.check):
                 if not (project / ref).exists():
                     bad.append(f"task {t.id}: check names {ref}, which does not exist")
-            if "pytest" not in t.check and any((project / "tests").glob("test_*.py")):
+            if "pytest" not in t.check and any((project / "tests").glob("test_*.py")) and (
+                    not replaced or t.id.startswith(replaced + "-")):
                 bad.append(f"task {t.id}: the check runs no tests, so the task can be reported done with nothing "
                            "built; make it run the test file (or `-k` selection) that this task must turn green")
             if len(t.prompt) < 80:
