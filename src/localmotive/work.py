@@ -629,7 +629,17 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         _, offset = _tokens_since(root, 0)
         t0 = time.monotonic()
         run.last_winner = run.model
+        before = _fingerprint(root)
         ok, out, attempt = run.attempt_task(task)
+        # A planning step whose sessions wrote part of the document and ran out goes on from what is there.
+        for _ in range(int(proj.get("extra_rounds", 3)) if task.free_tests else 0):
+            now_print = _fingerprint(root)
+            if ok or now_print == before:
+                break
+            before = now_print
+            log(f"[{task.id}] not accepted yet, but the files moved; another round on the work so far")
+            ok, out, more = run.attempt_task(task)
+            attempt += more
         # A large step that is visibly converging gets further rounds: its work stays in the files, and
         # stopping would only make a person restart the same command.
         best = _passed(out)
