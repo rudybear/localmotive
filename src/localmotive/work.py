@@ -54,6 +54,9 @@ _RULES = """Rules for this task:
 - Work in small steps: write a little, run it, fix it, then go on. When something fails, read the
   error and the code it points to before changing anything, and change one thing at a time.
 - Do not change, delete or skip existing tests to make them pass. Fix the code.
+- What the program prints and reports must be what it really does. Never output a value the
+  code does not compute or describe a structure the code does not use; a test that passes on such
+  a value is a failure, and a reviewer compares your changes with the task after the check passes.
 - Keep each file you write under about 250 lines per write: create a long file with its first part,
   then add the rest with further edits. One very long reply can be cut off and lose the work.
 - Build and run early and often: after reading what you need, make the smallest change that
@@ -159,6 +162,48 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
     return root, proj, tasks
 
 
+_AUDIT = """You audit one step of a software build. You get the task that was given to a programmer and
+the diff of what they changed. The automatic tests for the step pass. Decide whether the changes
+really build what the task describes, or whether the tests pass because the program only reports,
+hard-codes or stubs what it should compute or do (for example a report field set to a constant
+where the task asks for a real data structure, or a function that returns the expected answer).
+Leaving out something the task itself assigns to a later step is fine, and so are small omissions.
+Answer done=false only when a substantial part of the task is absent or faked, and say in under
+150 words exactly what is missing."""
+
+
+def _stage_extract(cwd: Path, task_id: str) -> str:
+    """For a large SPEC.md with per-stage subsections (`### S9 — ...`) and a task of one stage: a file
+    with the general sections plus that stage's and the previous stage's subsections and criteria."""
+    spec = (cwd / "SPEC.md").read_text(errors="replace")
+    m = re.search(r"(?:^|-)s(\d+)(?:-|$)", task_id)
+    if len(spec) < 40_000 or not m or not re.search(r"^### S\d+\b", spec, re.M):
+        return "SPEC.md"
+    k = int(m.group(1))
+    keep, out, on = {k - 1, k}, [], True
+    in_ac = False
+    for line in spec.splitlines():
+        h = re.match(r"### S(\d+)\b", line)
+        if h:
+            on = int(h.group(1)) in keep
+        elif line.startswith("## "):
+            on, in_ac = True, line.startswith("## Acceptance criteria")
+        elif in_ac:
+            a = re.match(r"- AC-\d+ \[S(\d+)\]", line)
+            if a:
+                on = int(a.group(1)) in keep
+        if on:
+            out.append(line)
+    if not re.search(rf"^### S{k}\b", spec, re.M):
+        return "SPEC.md"
+    path = cwd / ".localmotive" / "spec-stage.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"<!-- Extract of SPEC.md for build stage S{k}: the general sections, the subsections and "
+                    f"acceptance criteria of S{k - 1} and S{k}. Other stages are in SPEC.md; read them there "
+                    "(grep `### S`) only when you need them. -->\n" + "\n".join(out) + "\n")
+    return ".localmotive/spec-stage.md"
+
+
 def ask_model(role: str, system: str, text: str, schema: dict | None = None, max_tokens: int = 3000,
               fallback: bool = True) -> str:
     """One question to a role through the gateway. Returns the reply text ('' if nobody can answer)."""
@@ -248,7 +293,8 @@ class _Run:
                 cancel: threading.Event | None = None) -> None:
         cwd = cwd or self.root
         own = task.context is not None
-        attach = [f"@{c}" for c in (task.context if own else self.proj.get("context", [])) if (cwd / c).exists()]
+        attach = [f"@{_stage_extract(cwd, task.id) if c == 'SPEC.md' else c}"
+                  for c in (task.context if own else self.proj.get("context", [])) if (cwd / c).exists()]
         if (cwd / ".localmotive" / "notes.md").exists() and not own:
             attach.append("@.localmotive/notes.md")
         if self.proj.get("map", False):
@@ -331,6 +377,26 @@ class _Run:
         self.last_winner = model
         return self.check(task)
 
+    def audit(self, task: Task) -> str:
+        """After the check passes: does the change build what the task asks, or only satisfy the tests?
+        Returns what is missing, or '' when the work stands (or nobody could judge)."""
+        _git(self.root, "add", "-A", "-N", "--", ".", ":!.localmotive")
+        diff = subprocess.run(["git", "diff", "HEAD", "--", ".", ":!.localmotive", ":!*.lock", ":!third_party"],
+                              cwd=self.root, capture_output=True, text=True, errors="replace").stdout
+        if not diff.strip():
+            return ""
+        if len(diff) > 60_000:
+            diff = diff[:45_000] + "\n... (diff cut) ...\n" + diff[-15_000:]
+        reply = ask_model("review", _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
+                          schema={"type": "object", "required": ["done", "missing"],
+                                  "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}},
+                          max_tokens=1500, fallback=False)
+        try:
+            verdict = json.loads(reply)
+        except ValueError:
+            return ""
+        return "" if verdict.get("done", True) else str(verdict.get("missing", "")).strip()[:1500]
+
     def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
         """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
         ok, out, attempt = False, "", 0
@@ -370,6 +436,14 @@ class _Run:
             else:
                 self.session(task, prompt)
                 ok, out = self.check(task)
+            if ok and not task.free_tests and attempt < task.attempts and self.proj.get("audit", True):
+                missing = self.audit(task)
+                if missing:
+                    self.log(f"[{task.id}] check passes, but the audit finds the work incomplete: {missing[:300]}")
+                    ok, out = False, ("The check passes, but a reviewer who compared the task with the changes "
+                                      "found that the work is not really done:\n" + missing +
+                                      "\nBuild what is missing; do not merely report it.")
+                    continue
             if ok:
                 break
             self.log(f"[{task.id}] check failed")
