@@ -485,8 +485,12 @@ class _Run:
             f"session. Its work so far is in the files. Rewrite `{rel}`: replace the single `[[task]]` entry "
             f"with id `{task.id}` by 2 to 4 smaller tasks with ids `{task.id}-1`, `{task.id}-2`, ... that reach "
             "the same result in steps. Look at the code and at the failing check output first, so the steps "
-            "start from what already works. Each new task needs its own narrower `check` (for example the "
-            "build alone, then selected tests with `pytest -k`), and the last one must keep the original "
+            "start from what already works; if the failing task turned out to rest on groundwork that "
+            "earlier tasks never really built, the first steps build that groundwork. Each new task needs "
+            "its own narrower `check`: selected tests with `pytest -k`, or, for groundwork that no test "
+            "covers yet, the build plus the test files that pass today (so nothing regresses). After such "
+            "a check passes a reviewer compares the changes with the task text, so the text must say "
+            "exactly what has to exist in the code afterwards. The last task must keep the original "
             "check exactly. Give each a prompt that says precisely what to do and what the likely cause of "
             "the earlier failure is. Do not change any other task or the [project] table, and do not "
             f"change code or tests in this session.\n\nEnd of the failing check output:\n```\n{out[-3000:]}\n```"),
@@ -524,7 +528,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not ok and recover and not task.free_tests:
             if run.dispute(task, out):
                 ok, how = True, " after the tests were corrected"
-            elif sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 2 \
+            elif sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 3 \
                     and run.split(task, out):
                 usage, _ = _tokens_since(root, offset)
                 with run.journal.open("a") as f:
