@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import shutil
 import subprocess
 from pathlib import Path
@@ -321,6 +322,19 @@ def write_bootstrap(project: Path, goal: Path, model: str = "localmotive/coder")
     return path
 
 
+def _samples_note(project: Path) -> str:
+    """Real input files the owner put in `samples/`: specifications and tests must use them."""
+    d = project / "samples"
+    names = sorted(f.name for f in d.iterdir() if f.is_file()) if d.is_dir() else []
+    if not names:
+        return ""
+    return ("\n- `samples/` holds real input files supplied by the owner (" + ", ".join(names[:12]) + "). The "
+            "program is judged on what it does with files like these, not only with small made-up inputs: "
+            "where this stage changes what such a file produces, say what must be observable in the "
+            "program's output for it, and test that by running the program on the file and measuring the "
+            "output itself (its values, its pixels), never only a field the program reports about itself.")
+
+
 def _task(tid: str, check: str, prompt: str, critique: tuple[list[str], str] | None = None) -> str:
     t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\nprompt = \'\'\'\n{prompt}\n\'\'\'\n"
     if critique:
@@ -352,7 +366,7 @@ def write_tests_plan(project: Path, model: str = "localmotive/coder") -> Path:
              _task("tests-helpers", "localmotive verify helpers --dir .", _HELPERS)]
     for num, labels in criteria_by_stage(spec).items():
         parts.append(_task(f"tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
-                           _STAGE_TESTS.format(num=num, criteria=", ".join(labels))))
+                           _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + _samples_note(project)))
     parts += [_task("tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
                     (["SPEC.md", "tests/*.py"], _TESTS_REVIEW_ASK)),
               _task("plan", "localmotive verify plan --dir .", _PLAN)]
@@ -529,7 +543,8 @@ def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
         if num > ch["last_stage"]:
             parts.append(_task(f"c{n}-spec-s{num}", f"localmotive verify spec-stage --dir . --stage {num}",
                                _CH_SPEC_STAGE.format(n=n, num=num, ex=ex, stage_line=line, expect="\n".join(
-                                   ln.split("=>")[0].rstrip() for ln in by_stage.get(num, [])) or "(none listed)")))
+                                   ln.split("=>")[0].rstrip() for ln in by_stage.get(num, [])) or "(none listed)")
+                               + _samples_note(project)))
     parts.append(_task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE.replace(
         "under 600 lines", f"under {ch["spec_lines"] + 1500} lines"),
         (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)))
@@ -546,7 +561,7 @@ def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
              'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n']
     extra = ("\n- This is a change to an existing program: tests/helpers.py and the earlier test files exist. "
              "If an earlier test file still has a test for a criterion that SPEC.md no longer contains, "
-             "delete that test.")
+             "delete that test.") + _samples_note(project)
     for num, labels in criteria_by_stage(spec).items():
         if num > ch["last_stage"]:
             parts.append(_task(f"c{n}-tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
@@ -559,6 +574,76 @@ def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
     path = project / ".localmotive" / f"change{n}b.toml"
     path.write_text("\n".join(parts))
     return path
+
+
+# --- after a build: what was asked for and is still not there ------------------------------------
+_GAPS = """The program in this directory was built in stages, each accepted when its tests passed. Tests
+can pass while a thing that was asked for is absent. `{ex}` lists what the owner expects (lines
+`- E-n — text`; ignore anything after `=>`). Find out, from the source code, which of them the
+program really does. Write `{out}` with exactly one line per expectation, in the same order:
+
+- E-n — MET: path/to/file:LINE — what that line does
+- E-n — MISSING: what is absent or only pretended
+
+Rules:
+- Write the file early with every entry as MISSING, then go through the entries and upgrade each one
+  you can prove. Search with grep; read only the lines around a match.
+- MET needs the line where the thing is *done*: computed, sampled, drawn, sent. A value that is
+  only parsed, stored, uploaded, bound or reported, and never used to produce the program's
+  output, is MISSING. So is a shortcut that replaces the real thing (one sample standing for a
+  whole image, a constant standing for a computation).
+- An expectation with several parts is MET only when all parts are; otherwise MISSING, naming the
+  parts that are absent.
+- Do not run the tests and do not change any other file. This is an inspection, not a repair.
+"""
+
+_GAPS_RECHECK = """`{out}` is an inspection of this program against `{ex}`: each expectation marked MET
+with a source line, or MISSING. The inspector may have been generous. For every MET entry, open
+the cited line and try to refute it: is the thing really done there, with its result reaching the
+program's output, or only parsed, stored, bound, reported, or done for a special case? Follow the
+value to where it is used. Change an entry to `- E-n — MISSING: ...` when the citation does not
+hold, or when part of the expectation is absent. Correct a MISSING entry to MET only if you find
+the line that does it. Keep the format and order, one line per expectation; change no other file.
+"""
+
+
+def gap_files(project: Path) -> list[tuple[str, str]]:
+    """(expectations file, gaps file) pairs, relative to the project."""
+    state = project / ".localmotive"
+    return [(f".localmotive/{f.name}", f".localmotive/{f.name.replace('expectations', 'gaps')}")
+            for f in sorted(state.glob("expectations*.md"))]
+
+
+def write_gaps(project: Path, model: str = "localmotive/coder") -> Path:
+    """Plan of the inspection: for each expectations file, one session that marks, one that tries to refute."""
+    parts = [f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = []\n'
+             'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 120\nmemory_max = "16G"\nrecover = false\n']
+    run = time.strftime("%m%d%H%M")
+    for ex, out in gap_files(project):
+        tag = f"{Path(out).stem}-{run}"                 # a new inspection each time, never "already done"
+        (project / out).unlink(missing_ok=True)
+        check = f"localmotive verify gaps --dir . --file {out}"
+        parts += [_task(tag, check, _GAPS.format(ex=ex, out=out)),
+                  _task(tag + "-recheck", check, _GAPS_RECHECK.format(ex=ex, out=out))]
+    path = project / ".localmotive" / "gaps.toml"
+    path.write_text("\n".join(parts))
+    return path
+
+
+def gaps_request(project: Path) -> str:
+    """The MISSING entries as the text of a change request ('' when nothing is missing)."""
+    lines = []
+    for ex, out in gap_files(project):
+        want = dict(re.findall(r"^- (E-\d+) — (.*?)(?:\s*=>.*)?$", (project / ex).read_text(), re.M))
+        got = project / out
+        for eid, why in re.findall(r"^- (E-\d+) — MISSING: (.*)$", got.read_text() if got.exists() else "", re.M):
+            if eid in want:
+                lines.append(f"- {want[eid]}\n  Not there yet: {why.strip()}")
+    if not lines:
+        return ""
+    return ("An inspection of the finished program found that the following, which were asked for before, are "
+            "absent or only pretended although the tests pass. Build each of them for real, and test each on "
+            "the program's actual output:\n\n" + "\n".join(lines) + "\n")
 
 
 # --- mechanical checks of what the planning sessions produced ---------------------------------
@@ -578,7 +663,7 @@ def stage_numbers(spec: str) -> list[int]:
 
 
 def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | None = None,
-           stage: int | None = None) -> list[str]:
+           stage: int | None = None, file: str | None = None) -> list[str]:
     """Returns the list of problems; empty means the stage's output is acceptable."""
     bad: list[str] = []
     if kind == "feasibility":
@@ -771,6 +856,32 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             m = re.search(r"(\d+) tests? collected", out)
             if not m or int(m.group(1)) < max(15, len(_criteria(spec))):
                 bad.append(f"only {m.group(1) if m else 0} tests collected; the acceptance criteria need more")
+    elif kind == "gaps":
+        for ex, out in gap_files(project):
+            if file and out != file:
+                continue
+            ids = re.findall(r"^- (E-\d+) — ", (project / ex).read_text(), re.M)
+            f = project / out
+            if not f.exists():
+                bad.append(f"{out} does not exist yet")
+                continue
+            text = f.read_text()
+            for eid in ids:
+                rows = re.findall(rf"^- {eid} — (MET|MISSING): (.*)$", text, re.M)
+                if len(rows) != 1:
+                    bad.append(f"{out}: {eid} needs exactly one line `- {eid} — MET: file:LINE — note` or "
+                               f"`- {eid} — MISSING: what is absent` (found {len(rows)})")
+                    continue
+                mark, rest = rows[0]
+                m = re.match(r"`?([\w./-]+):(\d+)", rest)
+                if mark == "MET":
+                    src = project / m.group(1) if m else None
+                    if not m or not src.is_file() or int(m.group(2)) > src.read_text(errors="replace").count("\n") + 1:
+                        bad.append(f"{out}: {eid} is MET but does not start with an existing `file:LINE`")
+                elif len(rest.strip()) < 20:
+                    bad.append(f"{out}: {eid} is MISSING without saying what is absent")
+            if len(bad) > 12:
+                bad = bad[:12] + ["(more of the same)"]
     elif kind == "split":
         part = project / ".localmotive" / "split.toml"
         if not part.exists():

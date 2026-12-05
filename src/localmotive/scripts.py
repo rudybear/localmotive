@@ -205,7 +205,7 @@ def compile_project(project: Path, min_count: int = 3, do_validate: bool = True)
             try:
                 m = json.loads(f.read_text())
                 known[tuple(m["commands"])] = m
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):      # rejected.json is a list, not a manifest
                 pass
     rejected_file = sdir / "rejected.json"     # not tried again: a script that hung once will hang again
     try:

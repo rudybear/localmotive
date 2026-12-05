@@ -409,7 +409,11 @@ class _Run:
             return False, _NO_CHANGE
         return ok, out
 
-    def audit(self, task: Task) -> str:
+    def second_reviewer(self) -> str:
+        roles = [r.strip() for r in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",") if r.strip()]
+        return next((r for r in roles if r != "review"), "coder")
+
+    def audit(self, task: Task, role: str = "review") -> str:
         """After the check passes: does the change build what the task asks, or only satisfy the tests?
         Returns what is missing, or '' when the work stands (or nobody could judge)."""
         _git(self.root, "add", "-A", "-N", "--", ".", ":!.localmotive")
@@ -420,7 +424,7 @@ class _Run:
             return ""
         if len(diff) > 60_000:
             diff = diff[:45_000] + "\n... (diff cut) ...\n" + diff[-15_000:]
-        reply = ask_model("review", _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
+        reply = ask_model(role, _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
                           schema={"type": "object", "required": ["done", "missing"],
                                   "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}},
                           max_tokens=1500, fallback=False)
@@ -488,13 +492,27 @@ class _Run:
             else:
                 self.session(task, prompt)
                 ok, out = self.checked(task)
-            if ok and not task.free_tests and attempt < task.attempts and self.proj.get("audit", True):
+            if ok and not task.free_tests and self.proj.get("audit", True):
                 missing = self.audit(task)
+                if missing and attempt >= task.attempts:
+                    # Last attempt: a second reviewer decides. If both find the work faked, the task fails
+                    # with the finding as its output, so that recovery splits it instead of accepting it.
+                    second = self.audit(task, role=self.second_reviewer())
+                    if not second:
+                        self.log(f"[{task.id}] audit finding not confirmed by a second reviewer; accepted")
+                        with (self.state / "notes.md").open("a") as f:
+                            f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted "
+                                    f"although one reviewer found it incomplete: {missing[:400]}\n")
+                        missing = ""
+                    else:
+                        missing += "\nSecond reviewer: " + second
                 if missing:
                     self.log(f"[{task.id}] check passes, but the audit finds the work incomplete: {missing[:300]}")
                     ok, out = False, ("The check passes, but a reviewer who compared the task with the changes "
                                       "found that the work is not really done:\n" + missing +
                                       "\nBuild what is missing; do not merely report it.")
+                    if attempt >= task.attempts:
+                        break
                     continue
             if ok:
                 if not task.free_tests and not subprocess.run(

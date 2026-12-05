@@ -104,10 +104,30 @@ def _plan(a) -> int:
     return code
 
 
+def _gaps(a) -> int:
+    from pathlib import Path
+    from .planner import gaps_request, write_gaps
+    from .work import run_plan
+    project = Path(a.dir).resolve()
+    if not list((project / ".localmotive").glob("expectations*.md")):
+        print("no expectations file in this project: nothing to inspect against", file=sys.stderr)
+        return 2
+    code = run_plan(write_gaps(project, a.model))
+    if code:
+        return code
+    text = gaps_request(project)
+    out = project / ".localmotive" / "gaps-request.txt"
+    out.write_text(text)
+    print(text or "nothing missing")
+    if text:
+        print(f"Written to {out}; pass it to `localmotive plan {out} --dir {project} --extend --build`.")
+    return 0
+
+
 def _verify(a) -> int:
     from pathlib import Path
     from .planner import verify
-    bad = verify(a.kind, Path(a.dir).resolve(), a.plan, a.replaced, a.stage)
+    bad = verify(a.kind, Path(a.dir).resolve(), a.plan, a.replaced, a.stage, a.file)
     for b in bad:
         print("PROBLEM: " + b)
     print("ok" if not bad else f"{len(bad)} problem(s)")
@@ -171,8 +191,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--ignore-preflight", action="store_true", help="plan even if the machine check finds a fault")
     s.set_defaults(fn=_plan)
 
+    s = sub.add_parser("gaps", help="inspect a built project: which expectations does the code really meet")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--model", default="localmotive/coder")
+    s.set_defaults(fn=_gaps)
+
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split"])
+    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split", "gaps"])
+    s.add_argument("--file", help="with `gaps`: the gaps file to check")
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")
     s.add_argument("--stage", type=int, help="with `tests` or `spec-stage`: the build stage to check")
