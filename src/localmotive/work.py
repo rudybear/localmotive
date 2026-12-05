@@ -318,8 +318,17 @@ class _Run:
                 cancel: threading.Event | None = None) -> None:
         cwd = cwd or self.root
         own = task.context is not None
-        attach = [f"@{_stage_extract(cwd, task.id) if c == 'SPEC.md' else c}"
-                  for c in (task.context if own else self.proj.get("context", [])) if (cwd / c).exists()]
+        names = [_stage_extract(cwd, task.id) if c == "SPEC.md" else c
+                 for c in (task.context if own else self.proj.get("context", [])) if (cwd / c).exists()]
+        # A file that would fill a quarter of the model's context is not attached: the session starts
+        # nearly full, writes a handoff and ends. It is told where the file is instead.
+        room = int(os.environ.get("LOCALMOTIVE_CONTEXT", "110000"))
+        large = [c for c in names if (cwd / c).stat().st_size > room]        # ~4 characters per token
+        for c in large:
+            lines = (cwd / c).read_text(errors="replace").count("\n")
+            prompt += (f"\n\n`{c}` is too large to attach ({lines} lines). It is in the project directory: "
+                       "find what you need with grep and read only those line ranges.")
+        attach = [f"@{c}" for c in names if c not in large]
         if (cwd / ".localmotive" / "notes.md").exists() and not own:
             attach.append("@.localmotive/notes.md")
         if self.proj.get("map", False):

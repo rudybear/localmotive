@@ -486,7 +486,7 @@ def write_change(project: Path, goal: Path, model: str = "localmotive/coder") ->
     goal_md = (project / "GOAL.md").read_text()
     ch = _change_state(project)
     if request not in goal_md:                      # otherwise this is a resumed run of the same change
-        ch = {"n": ch.get("n", 1) + 1, "last_stage": max(stage_numbers(spec)),
+        ch = {"n": ch.get("n", 1) + 1, "last_stage": max(stage_numbers(spec)), "acs": _criteria(spec),
               "last_ac": max(int(c[3:]) for c in _criteria(spec)), "spec_lines": spec.count("\n")}
         (project / "GOAL.md").write_text(goal_md.rstrip() + f"\n\n## Change request {ch['n']}\n\n{request}\n")
         (state / "change.json").write_text(json.dumps(ch))
@@ -553,10 +553,43 @@ def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
     return path
 
 
+def prune_stale_tests(project: Path) -> list[str]:
+    """Remove tests of criteria that the revised SPEC.md no longer contains. Mechanical, so no session has
+    to spend its budget on it. Returns what was done, for the log."""
+    import ast
+    known, done = set(_criteria((project / "SPEC.md").read_text())), []
+    for f in sorted((project / "tests").glob("test_*.py")):
+        text = f.read_text(errors="replace")
+        if not known or not set(re.findall(r"\bAC-\d+\b", text)) - known:
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        lines, cut = text.split("\n"), []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                labels = set(re.findall(r"\bAC-\d+\b", ast.get_docstring(node) or ""))
+                if labels and not labels & known:
+                    start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                    cut.append((start - 1, node.end_lineno))
+                    done.append(f"tests/{f.name}: removed {node.name} ({', '.join(sorted(labels))} left SPEC.md)")
+        for a, b in sorted(cut, reverse=True):
+            del lines[a:b]
+        text = "\n".join(lines)
+        for lab in sorted(set(re.findall(r"\bAC-\d+\b", text)) - known):
+            text = re.sub(rf"\b{lab}\b", f"former criterion {lab[3:]}", text)
+            done.append(f"tests/{f.name}: mention of {lab} reworded (it left SPEC.md)")
+        f.write_text(text)
+    return done
+
+
 def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
     """Second phase of a change: tests for each new stage, review, and the tasks that build them."""
     ch = _change_state(project)
     n, spec = ch["n"], (project / "SPEC.md").read_text()
+    for line in prune_stale_tests(project):
+        print(f"[c{n}-tests] {line}", flush=True)
     parts = [f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["SPEC.md"]\n'
              'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n']
     extra = ("\n- This is a change to an existing program: tests/helpers.py and the earlier test files exist. "
@@ -774,6 +807,12 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             gone = [f"S{k}" for k in range(1, ch["last_stage"] + 1) if k not in stages]
             if gone:
                 bad.append("build stages that are already built have disappeared from Build stages: " + ", ".join(gone))
+            lost = [c for c in ch.get("acs", []) if c not in _criteria(text)
+                    and not re.search(rf"\b{c} \(replaced by AC-\d+\)", text)]
+            if lost:
+                bad.append("acceptance criteria of the existing program were deleted: " + ", ".join(lost) + ". "
+                           "Restore each one; or, where this change really replaces the behaviour it described, "
+                           "write `AC-n (replaced by AC-m)` in the subsection of the stage that replaces it.")
             fresh = [k for k in stages if k > ch["last_stage"]]
             if not 2 <= len(fresh) <= 12:
                 bad.append(f"the change needs 2 to 10 new build stages numbered from S{ch['last_stage'] + 1}; "
