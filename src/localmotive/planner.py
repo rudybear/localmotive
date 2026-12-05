@@ -771,6 +771,22 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             m = re.search(r"(\d+) tests? collected", out)
             if not m or int(m.group(1)) < max(15, len(_criteria(spec))):
                 bad.append(f"only {m.group(1) if m else 0} tests collected; the acceptance criteria need more")
+    elif kind == "split":
+        part = project / ".localmotive" / "split.toml"
+        if not part.exists():
+            if replaced and re.search(rf'^id\s*=\s*"{re.escape(replaced)}"\s*$', (project / plan).read_text(), re.M):
+                return [".localmotive/split.toml does not exist yet"]
+            return verify("plan", project, plan, replaced)              # the plan was edited directly
+        from .work import splice_plan
+        cand = (project / plan).with_name((project / plan).name + ".candidate.toml")
+        cand.write_text(splice_plan((project / plan).read_text(), replaced or "", part.read_text()))
+        try:
+            bad = [b.replace(cand.name, ".localmotive/split.toml") for b in
+                   verify("plan", project, os.path.relpath(cand, project), replaced)]
+        finally:
+            cand.unlink(missing_ok=True)
+        if not re.match(r"\s*(#.*\n\s*)*\[\[task\]\]", part.read_text()):
+            bad.append(".localmotive/split.toml must contain only `[[task]]` entries")
     elif kind == "plan":
         path = project / plan
         try:

@@ -445,6 +445,14 @@ class _Run:
                                       "\nBuild what is missing; do not merely report it.")
                     continue
             if ok:
+                if not task.free_tests and not subprocess.run(
+                        ["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=self.root,
+                        capture_output=True, text=True).stdout.strip():
+                    self.log(f"[{task.id}] passed without changing any file")
+                    with (self.state / "notes.md").open("a") as f:
+                        f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted although "
+                                "its session changed no file (its check already passed). If what it was meant "
+                                "to build is missing, a later task has to build it.\n")
                 break
             self.log(f"[{task.id}] check failed")
         return ok, out, attempt
@@ -477,28 +485,51 @@ class _Run:
         return ok
 
     def split(self, task: Task, out: str) -> bool:
-        """Have a session replace the failed task in the plan with smaller ones."""
+        """Have a session write smaller tasks that replace the failed one; splice them into the plan."""
         before = self.path.read_text()
         rel = os.path.relpath(self.path, self.root)
+        part = self.state / "split.toml"
+        part.unlink(missing_ok=True)
+        entry = _task_block(before, task.id)[2]
         job = Task(f"split-{task.id}", (
-            f"Task `{task.id}` in `{rel}` failed {task.attempts} attempts; it is too large or too vague for one "
-            f"session. Its work so far is in the files. Rewrite `{rel}`: replace the single `[[task]]` entry "
-            f"with id `{task.id}` by 2 to 4 smaller tasks with ids `{task.id}-1`, `{task.id}-2`, ... that reach "
-            "the same result in steps. Look at the code and at the failing check output first, so the steps "
-            "start from what already works; if the failing task turned out to rest on groundwork that "
-            "earlier tasks never really built, the first steps build that groundwork. Each new task needs "
-            "its own narrower `check`: selected tests with `pytest -k`, or, for groundwork that no test "
-            "covers yet, the build plus the test files that pass today (so nothing regresses). After such "
-            "a check passes a reviewer compares the changes with the task text, so the text must say "
-            "exactly what has to exist in the code afterwards. The last task must keep the original "
-            "check exactly. Give each a prompt that says precisely what to do and what the likely cause of "
-            "the earlier failure is. Do not change any other task or the [project] table, and do not "
-            f"change code or tests in this session.\n\nEnd of the failing check output:\n```\n{out[-3000:]}\n```"),
-            f"localmotive verify plan --dir . --plan {rel} --replaced {task.id}", 2, 900, None, True)
+            f"Task `{task.id}` of the build plan failed {task.attempts} attempts; it is too large or too vague "
+            "for one session. Its work so far is in the files. Write `.localmotive/split.toml` containing "
+            f"only 2 to 4 `[[task]]` entries with ids `{task.id}-1`, `{task.id}-2`, ... that reach the same "
+            "result in steps; they will replace the failed entry in the plan automatically, so do not edit "
+            f"`{rel}` and do not copy other tasks. Look at the code and at the failing check output first, so "
+            "the steps start from what already works; if the failing task turned out to rest on groundwork "
+            "that earlier tasks never really built, the first steps build that groundwork. Each entry has "
+            "`id`, `check` and `prompt`, in the same form as the failed entry below. Each needs its own "
+            "narrower `check`: selected tests with `pytest -k`, or, for groundwork that no test covers yet, "
+            "the build plus the test files that pass today (so nothing regresses). After such a check passes "
+            "a reviewer compares the changes with the task text, so the text must say exactly what has to "
+            "exist in the code afterwards. The last entry must keep the original check exactly. Give each a "
+            "prompt that says precisely what to do and what the likely cause of the earlier failure is. Do "
+            "not change code or tests in this session. Write the file early; a session that only plans "
+            f"leaves nothing behind.\n\nThe failed entry:\n```toml\n{entry[:7000]}\n```\n\n"
+            f"End of the failing check output:\n```\n{out[-3000:]}\n```"),
+            f"localmotive verify split --dir . --plan {rel} --replaced {task.id}", 2, 900, None, True)
         ok, _, _ = self.attempt_task(job)
-        if not ok:
+        if ok and part.exists():
+            self.path.write_text(splice_plan(self.path.read_text(), task.id, part.read_text()))
+            part.unlink()
+        elif not ok:
             self.path.write_text(before)
         return ok
+
+
+def _task_block(plan: str, task_id: str) -> tuple[int, int, str]:
+    """(start, end, text) of the `[[task]]` entry with this id in the plan text."""
+    starts = [m.start() for m in re.finditer(r"^\[\[task\]\]", plan, re.M)] + [len(plan)]
+    for a, b in zip(starts, starts[1:]):
+        if re.search(rf'^id\s*=\s*"{re.escape(task_id)}"\s*$', plan[a:b], re.M):
+            return a, b, plan[a:b]
+    return len(plan), len(plan), ""
+
+
+def splice_plan(plan: str, task_id: str, new_entries: str) -> str:
+    a, b, _ = _task_block(plan, task_id)
+    return plan[:a] + new_entries.strip() + "\n\n" + plan[b:]
 
 
 def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log=print) -> int:
