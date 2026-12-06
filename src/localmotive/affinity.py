@@ -27,6 +27,20 @@ class Chain:
         return self.tokens[-1] if self.tokens else 0
 
 
+_MEDIA_TOKENS = 1500      # what one attached picture costs a model, roughly; its base64 text is not tokens
+
+
+def _media_excess(message: dict, chars_per_token: float) -> int:
+    """Characters by which inline pictures (data: URLs) overstate a message's size."""
+    content, excess = message.get("content"), 0
+    if isinstance(content, list):
+        for part in content:
+            url = (part.get("image_url") or {}).get("url", "") if isinstance(part, dict) else ""
+            if isinstance(url, str) and url.startswith("data:"):
+                excess += max(0, len(url) - int(_MEDIA_TOKENS * chars_per_token))
+    return excess
+
+
 def build_chain(body: dict, chars_per_token: float) -> Chain:
     h = hashlib.blake2b(digest_size=12)
     tools = body.get("tools")
@@ -41,7 +55,7 @@ def build_chain(body: dict, chars_per_token: float) -> Chain:
     for m in body.get("messages", []):
         s = json.dumps(m, sort_keys=True, ensure_ascii=False)
         h.update(b"\x00" + s.encode())
-        chars += len(s)
+        chars += len(s) - _media_excess(m, chars_per_token)
         hashes.append(h.hexdigest())
         tokens.append(int(chars / chars_per_token) + 1)
         if not conv_id and m.get("role") == "user":

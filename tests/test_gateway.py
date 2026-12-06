@@ -323,3 +323,10 @@ async def test_map_retries_cut_off_replies_and_keeps_worker_settings_when_pinned
                                                 "max_tokens": 10})
         bad = r.json()["results"][0]
         assert bad["error"] == "reply cut off at 20 tokens" and bad["attempts"] == 2
+
+
+def test_inline_picture_is_not_counted_as_text():
+    from localmotive.affinity import build_chain
+    pic = {"role": "user", "content": [{"type": "text", "text": "look"},
+                                       {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 800_000}}]}
+    assert build_chain({"messages": [pic]}, 4.0).total_tokens < 2000
