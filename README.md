@@ -139,6 +139,32 @@ uv run localmotive work plan.toml --report   # time, model calls and tokens per 
 Write the checks yourself (or with a stronger model). A local model marking its own work is
 not a check.
 
+## Checking that the result is real
+
+Tests written by the same models that write the code can pass while the program does not work.
+In one project 67 tests passed while the renderer drew an empty picture. Three things stand
+outside the tests:
+
+- **Probes** (`probes.toml` in the project, written by you): commands that run the program on real
+  inputs from `samples/`. A probe may name a picture and say in words what it must show; a
+  vision-capable model in the fleet (`LOCALMOTIVE_VISION`, default `alt1,coder`) looks at it.
+  Probes run at the end of a build, and a probe that has passed once is run again after every
+  accepted task: a task that breaks it is not accepted. Sessions cannot edit probes or samples;
+  the runner restores them. `localmotive probes --dir D` runs them by hand.
+
+  ```toml
+  [[probe]]
+  id = "helmet-front"
+  run = "cmake --build build >/dev/null && ./build/viewer --headless samples/helmet.glb --out {out}/helmet.png"
+  image = "{out}/helmet.png"
+  expect = "The front of a helmet with a dark visor, filling a good part of the frame. Not an empty picture."
+  ```
+- **Gap inspection** (`localmotive gaps --dir D`): after a build, one session marks each expectation
+  as met, citing the source line, or missing; a second tries to refute it. What is missing is
+  written as a change request for `localmotive plan --extend`.
+- **Audit**: after a task's check passes, a reviewer compares the diff with the task. On the last
+  attempt a second reviewer decides, and tests are changed only when two reviewers find them wrong.
+
 ## Script compiler
 
 After each task the runner mines `.localmotive/trace.jsonl` for shell commands, or short

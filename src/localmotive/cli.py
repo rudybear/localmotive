@@ -124,6 +124,17 @@ def _gaps(a) -> int:
     return 0
 
 
+def _probes(a) -> int:
+    from pathlib import Path
+    from .work import run_probes
+    results = run_probes(Path(a.dir).resolve())
+    for r in results:
+        print(f"{r['id']}: " + ("ok" if r["ok"] else "not judged: " + r["why"] if r["ok"] is None else "FAILED\n" + r["why"]))
+    if not results:
+        print("no probes.toml in this project")
+    return 1 if any(r["ok"] is False for r in results) else 0
+
+
 def _verify(a) -> int:
     from pathlib import Path
     from .planner import verify
@@ -195,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dir", required=True)
     s.add_argument("--model", default="localmotive/coder")
     s.set_defaults(fn=_gaps)
+
+    s = sub.add_parser("probes", help="run the owner's probes (probes.toml) on a project and judge the results")
+    s.add_argument("--dir", required=True)
+    s.set_defaults(fn=_probes)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
     s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split", "gaps"])

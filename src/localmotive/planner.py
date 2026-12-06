@@ -246,7 +246,9 @@ label: {criteria}.
 _TESTS_REVIEW_ASK = """You are reviewing acceptance tests against a specification before any code is
 written. List concrete problems, most serious first, at most 15, numbered. Look for: an expected
 value that contradicts the spec or is miscalculated (redo the arithmetic); a test that depends on
-behaviour the spec does not define; a test that could pass without the feature being implemented;
+behaviour the spec does not define; a test that could pass without the feature being implemented, above all one that
+only reads what the program reports about itself (a field in a report, a printed line) where it
+could measure the produced output (the file, the pixels, the values);
 acceptance criteria with no test; helper code that builds an invalid input; a test in the file
 for stage k (`test_0k_...`) that can only pass once a later build stage exists. Name the test function
 for each point and say what the correct expectation is."""

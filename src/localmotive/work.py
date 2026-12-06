@@ -228,7 +228,73 @@ def _stage_extract(cwd: Path, task_id: str) -> str:
     return ".localmotive/spec-stage.md"
 
 
-def ask_model(role: str, system: str, text: str, schema: dict | None = None, max_tokens: int = 3000,
+# --- probes: the owner's own checks, which the coding models neither write nor edit -----------------
+_JUDGE = """You are shown a picture produced by a program, and a description by the program's owner of what
+the picture must show. Look at the picture itself and decide whether it matches. Say first, in one or two
+plain sentences, what you actually see; then answer. Answer matches=false when something the owner
+describes is absent, or when something the owner rules out is there. Do not be generous: an empty,
+nearly uniform, wrongly oriented or garbled picture does not match."""
+
+
+def load_probes(root: Path) -> list[dict]:
+    f = root / "probes.toml"
+    return tomllib.loads(f.read_text()).get("probe", []) if f.exists() else []
+
+
+def _judge_image(image: Path, expect: str) -> tuple[bool | None, str]:
+    """A vision model compares the picture with the owner's description. None: nobody could look."""
+    import base64
+    data = image.read_bytes()
+    try:                                              # a smaller picture is read faster and as well
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        im.thumbnail((768, 768))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        data = buf.getvalue()
+    except Exception:
+        pass
+    content = [{"type": "text", "text": "The owner's description of what this picture must show:\n" + expect},
+               {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}]
+    schema = {"type": "object", "required": ["sees", "matches"],
+              "properties": {"sees": {"type": "string"}, "matches": {"type": "boolean"}}}
+    for role in [r.strip() for r in os.environ.get("LOCALMOTIVE_VISION", "alt1,coder").split(",") if r.strip()]:
+        try:
+            v = json.loads(ask_model(role, _JUDGE, content, schema, 800, fallback=False))
+            return bool(v["matches"]), str(v.get("sees", ""))[:500]
+        except (ValueError, KeyError, TypeError):
+            continue
+    return None, "no vision model answered"
+
+
+def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600) -> list[dict]:
+    """Run the owner's probes. Each result: id, ok (None when it could not be judged), why."""
+    out_dir = root / ".localmotive" / "out" / "probes"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    for p in load_probes(root):
+        if only is not None and p["id"] not in only:
+            continue
+        for f in out_dir.glob(p["id"] + ".*"):
+            f.unlink()
+        cmd = p["run"].replace("{out}", str(out_dir)).replace("{id}", p["id"])
+        ok, text = _run_check(cmd, root, float(p.get("timeout_s", timeout_s)))
+        res: dict = {"id": p["id"], "ok": ok, "why": "" if ok else "the command failed:\n" + text[-800:]}
+        if ok and p.get("image"):
+            img = Path(p["image"].replace("{out}", str(out_dir)).replace("{id}", p["id"]))
+            img = img if img.is_absolute() else root / img
+            if not img.exists():
+                res.update(ok=False, why=f"the command did not write {p['image']}")
+            else:
+                good, sees = _judge_image(img, p["expect"])
+                res.update(ok=good, why=("" if good else f"the picture must show: {p['expect'].strip()}\n"
+                                         f"A reviewer who looked at it sees: {sees}"))
+        results.append(res)
+    return results
+
+
+def ask_model(role: str, system: str, text: str | list, schema: dict | None = None, max_tokens: int = 3000,
               fallback: bool = True) -> str:
     """One question to a role through the gateway. Returns the reply text ('' if nobody can answer)."""
     url = os.environ.get("LOCALMOTIVE_URL", "http://127.0.0.1:8200").rstrip("/")
@@ -286,6 +352,11 @@ def _critique(root: Path, task: Task, log) -> str:
 def _files_in_check(root: Path, check: str) -> list[str]:
     return [w for w in dict.fromkeys(re.findall(r"[\w./-]+\.\w+", check)) if (root / w).is_file()]
 
+
+_DISPUTE = ("An implementation keeps failing its acceptance check. Decide where the fault "
+            "is. Answer 'tests' only if a test contradicts the specification, expects a value "
+            "that is miscalculated, or cannot pass for any correct implementation; name the test "
+            "and say exactly what is wrong. Otherwise answer 'code'.")
 
 _VERDICT = {"type": "object", "required": ["fault", "reason"],
             "properties": {"fault": {"type": "string", "enum": ["tests", "code"]}, "reason": {"type": "string"}}}
@@ -418,6 +489,37 @@ class _Run:
             return False, _NO_CHANGE
         return ok, out
 
+    def probe_state(self) -> dict:
+        f = self.state / "probes.json"
+        return json.loads(f.read_text()) if f.exists() else {}
+
+    def regressions(self) -> str:
+        """Owner's probes that passed before and fail now. '' when nothing broke."""
+        was = {k for k, v in self.probe_state().items() if v}
+        if not was or not load_probes(self.root):
+            return ""
+        self.protect()
+        bad = [r for r in run_probes(self.root, only=was) if r["ok"] is False]
+        return "\n\n".join(f"Probe `{r['id']}`: {r['why']}" for r in bad)
+
+    def protect(self) -> None:
+        """What the owner supplied is put back as committed: sessions must not adjust it to pass."""
+        for name in ("probes.toml", "samples", "probes"):
+            if (self.root / name).exists():
+                subprocess.run(["git", "checkout", "-q", "HEAD", "--", name], cwd=self.root, capture_output=True)
+
+    def final_probes(self) -> list[dict]:
+        """All probes, at the end of a build; remembers which pass so that later tasks may not break them."""
+        if not load_probes(self.root):
+            return []
+        self.protect()
+        results = run_probes(self.root)
+        state = self.probe_state()
+        state.update({r["id"]: True for r in results if r["ok"]})
+        state.update({r["id"]: False for r in results if r["ok"] is False})
+        (self.state / "probes.json").write_text(json.dumps(state))
+        return results
+
     def second_reviewer(self) -> str:
         roles = [r.strip() for r in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",") if r.strip()]
         return next((r for r in roles if r != "review"), "coder")
@@ -523,6 +625,17 @@ class _Run:
                     if attempt >= task.attempts:
                         break
                     continue
+            if ok and not task.free_tests:
+                broken = self.regressions()
+                if broken:
+                    self.log(f"[{task.id}] check passes, but it broke what worked before: {broken[:300]}")
+                    ok, out = False, ("The check passes, but the program no longer does something it did "
+                                      "before this task, as the owner's own checks show. These are run "
+                                      "outside the tests and cannot be edited. Find what your change broke "
+                                      "and repair it:\n" + broken)
+                    if attempt >= task.attempts:
+                        break
+                    continue
             if ok:
                 if not task.free_tests and not subprocess.run(
                         ["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=self.root,
@@ -543,16 +656,20 @@ class _Run:
         text = (f"Task:\n{task.prompt}\n\nCheck command: {task.check}\n\nEnd of its output after "
                 f"{task.attempts} failed attempts:\n{out[-5000:]}\n\n"
                 + _read_files(self.root, [*self.proj.get("context", []), *files], 90_000))
-        raw = ask_model("review", "An implementation keeps failing its acceptance check. Decide where the fault "
-                        "is. Answer 'tests' only if a test contradicts the specification, expects a value "
-                        "that is miscalculated, or cannot pass for any correct implementation; name the test "
-                        "and say exactly what is wrong. Otherwise answer 'code'.", text, _VERDICT, 1500)
+        raw = ask_model("review", _DISPUTE, text, _VERDICT, 1500)
         try:
             verdict = json.loads(raw)
         except ValueError:
             return False
         self.log(f"[{task.id}] reviewer verdict: {verdict.get('fault')}: {str(verdict.get('reason'))[:300]}")
         if verdict.get("fault") != "tests":
+            return False
+        try:                                    # tests are the contract: one opinion does not change them
+            second = json.loads(ask_model(self.second_reviewer(), _DISPUTE, text, _VERDICT, 1500, fallback=False))
+        except ValueError:
+            second = {}
+        if second.get("fault") != "tests":
+            self.log(f"[{task.id}] a second reviewer does not find the tests at fault; they stay as they are")
             return False
         fix = Task(task.id, task.prompt, task.check, 2, task.timeout_s, None, True)
         ok, _, _ = self.attempt_task(fix, extra=(
@@ -625,6 +742,11 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not gi.exists():
             gi.write_text(".localmotive/out/\n.venv/\n__pycache__/\n")
     recover = bool(proj.get("recover", True))
+    owned = [n for n in ("probes.toml", "samples", "probes") if (root / n).exists()]
+    if owned and (root / ".git").exists():         # the owner's files as they are now are the reference
+        _git(root, "add", "--", *owned)
+        _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost", "commit", "-q",
+             "-m", "owner: probes and samples", "--", *owned)
     i = 0
     while i < len(run.tasks):
         task = run.tasks[i]
@@ -697,6 +819,21 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")
+    if not only and any(not t.free_tests for t in run.tasks):
+        results = run.final_probes()
+        bad = [r for r in results if r["ok"] is False]
+        for r in results:
+            log(f"[probe {r['id']}] " + ("ok" if r["ok"] else "could not be judged: " + r["why"] if r["ok"] is None
+                                         else "FAILED: " + r["why"][:600]))
+        if bad:
+            text = ("The owner's own checks of the finished program fail. Each runs the program on a real "
+                    "input and looks at the result:\n\n" + "\n".join(
+                        f"- {r['why'].strip()}" for r in bad) + "\n")
+            (run.state / "probes-failed.txt").write_text(text)
+            log(f"The build is done but {len(bad)} probe(s) fail; see .localmotive/probes-failed.txt "
+                "(usable as a change request).")
+            return 5
+        (run.state / "probes-failed.txt").unlink(missing_ok=True)
     return 0
 
 
