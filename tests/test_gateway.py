@@ -330,3 +330,14 @@ def test_inline_picture_is_not_counted_as_text():
     pic = {"role": "user", "content": [{"type": "text", "text": "look"},
                                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 800_000}}]}
     assert build_chain({"messages": [pic]}, 4.0).total_tokens < 2000
+
+
+async def test_host_rewrites_values_it_does_not_accept(rig):
+    rig.add("pc", gen_tps=100.0, roles=("coder",))
+    rig.hosts["pc"].rewrite = {"reasoning_effort": {"medium": "high"}}
+    url, _ = rig.gateway()
+    async with httpx.AsyncClient(timeout=60) as c:
+        for effort in ("medium", "low"):
+            await c.post(url + "/v1/chat/completions", json={
+                "model": "coder", "reasoning_effort": effort, "messages": [{"role": "user", "content": effort}]})
+    assert [b["reasoning_effort"] for b in rig.sims["pc"].app.state.bodies] == ["high", "low"]

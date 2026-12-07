@@ -118,6 +118,9 @@ class Gateway:
         host = ctx.state.host
         fwd = {**host.extra_body, **host.role_body.get(as_role or str(body.get("model")), {}), **body}
         fwd["model"] = ctx.state.host.model
+        for name, values in host.rewrite.items():       # e.g. a server that has no "medium" reasoning effort
+            if isinstance(fwd.get(name), str) and fwd[name] in values:
+                fwd[name] = values[fwd[name]]
         injected = False
         if stream:
             fwd["stream"] = True

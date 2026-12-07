@@ -38,6 +38,7 @@ class Host:
     speed: Speed = field(default_factory=Speed)
     extra_body: dict = field(default_factory=dict)
     role_body: dict = field(default_factory=dict)   # role -> extra request fields for that role
+    rewrite: dict = field(default_factory=dict)     # request field -> {value sent by the client: value this host accepts}
     yield_external: bool = False   # llamacpp only: wait while other clients are using the host
 
 
@@ -123,6 +124,7 @@ def fleet_from_dict(data: dict, base: Path | None = None) -> Fleet:
             speed=_speed(t.get("speed", {})),
             extra_body=dict(t.get("extra_body", {})),
             role_body={str(k): dict(v) for k, v in t.get("role_body", {}).items()},
+            rewrite={str(k): dict(v) for k, v in t.get("rewrite", {}).items()},
             yield_external=bool(t.get("yield_external", False)),
         )
     if not hosts:

@@ -228,6 +228,10 @@ turns and shorter sessions matter more than shorter tool output.
   nothing. `extra_body` and `role_body` in the fleet file set request fields per host or per
   role, for example `thinking_budget_tokens = 1200` on llama.cpp, or
   `chat_template_kwargs = { enable_thinking = false }`.
+- **Values a server does not accept.** A `rewrite` table on a host translates request values
+  before forwarding, for example `[hosts.pc.rewrite.reasoning_effort]` with `medium = "high"`
+  for a server that has no medium effort. When the agent gets no answer at all, the runner
+  stops with the server's error instead of spending the task's attempts.
 - **Loops and bloated sessions.** The extension refuses a call repeated a third time with no
   file change in between, and when a session passes its tool or context budget it asks the
   model for a short handoff note and ends; the runner gives the note to the next fresh session.

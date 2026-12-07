@@ -386,7 +386,8 @@ class _Run:
         return _run_check(task.check, cwd or self.root, self.check_timeout, self.mem)
 
     def session(self, task: Task, prompt: str, cwd: Path | None = None, model: str | None = None,
-                cancel: threading.Event | None = None) -> None:
+                cancel: threading.Event | None = None) -> str:
+        """Run one agent session. Returns the error when the model never answered, else ""."""
         cwd = cwd or self.root
         own = task.context is not None
         names = [_stage_extract(cwd, task.id) if c == "SPEC.md" else c
@@ -413,6 +414,11 @@ class _Run:
         (cwd / ".localmotive" / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
         if code is None and not (cancel and cancel.is_set()):
             self.log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s ({model or self.model})")
+        # The agent printed nothing and left an error: the model never answered (bad request, endpoint
+        # down). Retrying the task cannot help, and its check must not be read as the model's result.
+        if code not in (0, None) and not pout.strip() and perr.strip():
+            return perr.strip().splitlines()[-1][:300]
+        return ""
 
     # --- racing: the same attempt on several models at once, first passing check wins ----
     def racers(self, task: Task) -> list[str]:
@@ -601,7 +607,10 @@ class _Run:
             if others:
                 ok, out = self.race(task, prompt, others)
             else:
-                self.session(task, prompt)
+                dead = self.session(task, prompt)
+                if dead:
+                    self.log(f"[{task.id}] the model did not answer: {dead}")
+                    raise SystemExit(f"stopped: {self.model} did not answer ({dead}). Fix the endpoint and rerun.")
                 ok, out = self.checked(task)
             if ok and not task.free_tests and self.proj.get("audit", True):
                 missing = self.audit(task)
