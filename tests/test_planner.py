@@ -174,7 +174,7 @@ def test_change_request_plans_only_new_stages(tmp_path):
     assert [t.id for t in load_plan(first)[2]] == ["c2-expectations", "c2-expectations-review", "c2-feasibility", "c2-stages"]
     assert "## Change request 2\n\nAdd PBR." in (tmp_path / "GOAL.md").read_text()
     assert write_change(tmp_path, goal) == first                       # resumed: same change number
-    assert any("2 to 10 new build stages" in b for b in verify("spec", tmp_path))
+    assert any("1 to 10 new build stages" in b for b in verify("spec", tmp_path))
     new = spec.replace("## Build stages", "\n".join(f"- AC-{i} [S{7 + (i - 13) // 6}] — new {i}" for i in range(13, 25))
                        + "\n## Build stages").replace("## Out of scope", "- S7 — a: adds\n- S8 — b: adds\n## Out of scope")
     (tmp_path / "SPEC.md").write_text(new)

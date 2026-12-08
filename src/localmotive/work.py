@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -85,6 +86,8 @@ class Task:
     critique: dict | None = None      # {files: [...], ask: "..."}: a second model reads them first
     free_tests: bool = False          # this task may change tests (planning and test repair)
     context: list | None = None       # files attached to this task instead of the project's list
+    only: list | None = None          # the only paths this task may change (git pathspecs); others are put back
+    audit: bool = False               # audit this task although it may change tests (test repair tasks)
 
 
 def _ext_path() -> str:
@@ -139,6 +142,17 @@ def _git(project: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=project, capture_output=True)
 
 
+def _fail_fast(check: str) -> str:
+    """A pytest check stops at the first failure and runs the tests that failed last time, then the
+    new test files, before the rest: a failing run ends in seconds instead of after the whole suite.
+    A passing run still runs everything."""
+    word = r"(?<![\w./-])pytest(?![\w-])"
+    if not re.search(word, check) or "--ff" in check or "--lf" in check:
+        return check
+    flags = "pytest --ff --nf" + ("" if re.search(r"\s(-x|--exitfirst|-\w*x\w*)(\s|$)", check) else " -x")
+    return re.sub(word, flags, check, count=1)
+
+
 def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
     with path.open("rb") as f:
         data = tomllib.load(f)
@@ -155,13 +169,25 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
         check = t.get("check", proj.get("check"))
         if not check:
             raise ValueError(f"task {t.get('id')}: no check command (set one on the task or the project)")
+        check = _fail_fast(check)
         tasks.append(Task(str(t["id"]), t["prompt"].strip(), check, int(t.get("attempts", proj.get("attempts", 3))),
                           float(t.get("timeout_s", proj.get("timeout_s", 1800))), t.get("critique"),
-                          bool(t.get("free_tests", False)), t.get("context")))
+                          bool(t.get("free_tests", False)), t.get("context"), t.get("only"),
+                          bool(t.get("audit", False))))
     if len({t.id for t in tasks}) != len(tasks):
         raise ValueError("task ids must be unique")
     return root, proj, tasks
 
+
+_TEST_EDIT = """A programmer was given a build task and, besides or instead of changing the program, changed
+existing acceptance tests. Tests are the contract and may only be changed when a test is itself wrong:
+it contradicts the task or specification, expects a miscalculated value, or cannot be passed by any
+correct program (for example it calls a helper wrongly). Loosening a tolerance, deleting an assertion,
+skipping a test or changing an expected value to what the program happens to produce is not justified
+unless the old value was demonstrably wrong. Answer justified=true only if every change in the diff
+is of the justified kind, and give the reason in under 80 words."""
+
+_ACCEPTED_BUT = "The task's check passes, but"
 
 _NO_CHANGE = ("The check passes, but no file was changed, and this check already passed before the task "
               "began: it does not measure this task. Build what the task text describes.")
@@ -194,6 +220,24 @@ where the task asks for a real data structure, or a function that returns the ex
 Leaving out something the task itself assigns to a later step is fine, and so are small omissions.
 Answer done=false only when a substantial part of the task is absent or faked, and say in under
 150 words exactly what is missing."""
+
+
+def _spec_stages(spec: str, keep: set[int]) -> str:
+    """SPEC.md with only the given stages' subsections and acceptance criteria (general sections stay)."""
+    out, on, in_ac = [], True, False
+    for line in spec.splitlines():
+        h = re.match(r"### S(\d+)\b", line)
+        if h:
+            on = int(h.group(1)) in keep
+        elif line.startswith("## "):
+            on, in_ac = True, line.startswith("## Acceptance criteria")
+        elif in_ac:
+            a = re.match(r"- AC-\d+ \[S(\d+)\]", line)
+            if a:
+                on = int(a.group(1)) in keep
+        if on:
+            out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def _stage_extract(cwd: Path, task_id: str) -> str:
@@ -259,10 +303,10 @@ def _judge_image(image: Path, expect: str) -> tuple[bool | None, str]:
                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}]
     schema = {"type": "object", "required": ["sees", "matches"],
               "properties": {"sees": {"type": "string"}, "matches": {"type": "boolean"}}}
-    for role in [r.strip() for r in os.environ.get("LOCALMOTIVE_VISION", "alt1,coder").split(",") if r.strip()]:
+    for role in [r.strip() for r in os.environ.get("LOCALMOTIVE_VISION", "coder,alt1").split(",") if r.strip()]:
         try:
             v = json.loads(ask_model(role, _JUDGE, content, schema, 800, fallback=False))
-            return bool(v["matches"]), str(v.get("sees", ""))[:500]
+            return v["matches"] is True, str(v.get("sees", ""))[:500]
         except (ValueError, KeyError, TypeError):
             continue
     return None, "no vision model answered"
@@ -278,7 +322,29 @@ def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600)
             continue
         for f in out_dir.glob(p["id"] + ".*"):
             f.unlink()
-        cmd = p["run"].replace("{out}", str(out_dir)).replace("{id}", p["id"])
+        fill = lambda t: t.replace("{out}", str(out_dir)).replace("{id}", p["id"])  # noqa: E731
+        if p.get("window"):
+            # A screen probe: the runner starts the program and looks at its window on the display.
+            from .screen import capture_window
+            shot = out_dir / (p["id"] + ".png")
+            if p.get("run"):
+                ok, text = _run_check(fill(p["run"]), root, float(p.get("timeout_s", timeout_s)))
+                if not ok:
+                    results.append({"id": p["id"], "ok": False, "why": "the command failed:\n" + text[-800:]})
+                    continue
+            why = capture_window(fill(p["start"]), p["window"], shot, root, float(p.get("settle_s", 6)),
+                                 p.get("drag"))
+            if why:
+                results.append({"id": p["id"], "ok": None if why.startswith("no display") else False, "why": why})
+                continue
+            good, sees = _judge_image(shot, "This is a capture of the screen area of the program's window. "
+                                      + p["expect"])
+            results.append({"id": p["id"], "ok": good, "why": "" if good else (
+                f"the program's window on the screen must show: {p['expect'].strip()}\nA reviewer who looked "
+                f"at a capture of the screen sees: {sees}\n(The capture is of the display itself, not of "
+                "the program's own buffer or saved file.)")})
+            continue
+        cmd = fill(p["run"])
         ok, text = _run_check(cmd, root, float(p.get("timeout_s", timeout_s)))
         res: dict = {"id": p["id"], "ok": ok, "why": "" if ok else "the command failed:\n" + text[-800:]}
         if ok and p.get("image"):
@@ -291,7 +357,22 @@ def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600)
                 res.update(ok=good, why=("" if good else f"the picture must show: {p['expect'].strip()}\n"
                                          f"A reviewer who looked at it sees: {sees}"))
         results.append(res)
+    _keep_failed(out_dir, results)
     return results
+
+
+def _keep_failed(out_dir: Path, results: list[dict]) -> None:
+    """Keep the picture a probe failed on: the next run of the probe overwrites it, and without it
+    nobody can tell a wrong picture from a wrong judgement."""
+    import shutil
+    keep = out_dir / "failed"
+    for r in results:
+        shot = out_dir / (r["id"] + ".png")
+        if r["ok"] is False and shot.exists():
+            keep.mkdir(exist_ok=True)
+            stamp = time.strftime("%m%d-%H%M%S")
+            shutil.copy(shot, keep / f"{r['id']}-{stamp}.png")
+            (keep / f"{r['id']}-{stamp}.txt").write_text(r["why"])
 
 
 def ask_model(role: str, system: str, text: str | list, schema: dict | None = None, max_tokens: int = 3000,
@@ -321,22 +402,30 @@ def ask_model(role: str, system: str, text: str | list, schema: dict | None = No
     return ""
 
 
-def _read_files(root: Path, patterns: list[str], budget: int = 110_000) -> str:
-    parts, left = [], budget
-    for pat in patterns:
-        for f in sorted(root.glob(pat)):
-            if not f.is_file() or left <= 0:
-                continue
-            text = f.read_text(errors="replace")[:left]
-            left -= len(text)
-            parts.append(f"===== {f.relative_to(root)} =====\n{text}")
-    return "\n\n".join(parts)
+def _read_files(root: Path, patterns: list[str], budget: int = 110_000, stages: list[int] | None = None) -> str:
+    """The files for a reviewer. With `stages`, SPEC.md is cut to those build stages, so that the
+    reviewer reads what is under review and not the first pages of a long document. The budget is
+    given to small files first: one large file must not leave the reviewer without the others."""
+    files = [f for pat in patterns for f in sorted(root.glob(pat)) if f.is_file()]
+    texts = {}
+    for f in files:
+        t = f.read_text(errors="replace")
+        if stages and f.name == "SPEC.md":
+            t = (f"<!-- Extract: the general sections and build stages {', '.join(f'S{k}' for k in stages)} "
+                 "only; the other stages exist and are not shown. -->\n" + _spec_stages(t, set(stages)))
+        texts[f] = t
+    left, take = budget, {}
+    for n, f in enumerate(sorted(texts, key=lambda f: len(texts[f]))):
+        share = left // (len(texts) - n)
+        take[f] = texts[f] if len(texts[f]) <= share else texts[f][:share] + "\n... (cut: the file is longer) ..."
+        left -= min(len(texts[f]), share)
+    return "\n\n".join(f"===== {f.relative_to(root)} =====\n{take[f]}" for f in dict.fromkeys(files))
 
 
 def _critique(root: Path, task: Task, log) -> str:
     """Notes from every reviewing role, asked at the same time (they run on different machines)."""
     c = task.critique or {}
-    text = _read_files(root, list(c.get("files", [])))
+    text = _read_files(root, list(c.get("files", [])), stages=c.get("stages"))
     if not text:
         return ""
     ask = c.get("ask", "Review these files and list concrete problems, most serious first.")
@@ -382,8 +471,180 @@ class _Run:
     def rows(self) -> list[dict]:
         return [json.loads(x) for x in self.journal.read_text().splitlines()] if self.journal.exists() else []
 
-    def check(self, task: Task, cwd: Path | None = None) -> tuple[bool, str]:
-        return _run_check(task.check, cwd or self.root, self.check_timeout, self.mem)
+    display = None
+
+    def ensure_display(self) -> None:
+        """The private display must be there before anything is run on it: a check that finds no
+        display skips or fails its window tests, and that says nothing about the program."""
+        if self.display is None or self.display.poll() is None:
+            return
+        self.log("the private display was gone; starting another")
+        _close_display(None if self.display.poll() is not None else self.display)
+        self.display = _own_display(self.proj, self.log)
+
+    def limit(self) -> float:
+        """Time limit for a check: the configured one, or more when checks of this project are known
+        to take longer (twice the longest passing run so far, plus two minutes)."""
+        f = self.state / "check-times.json"
+        try:
+            longest = max(json.loads(f.read_text()).values(), default=0)
+        except (OSError, ValueError):
+            longest = 0
+        return max(self.check_timeout, 2 * longest + 120)
+
+    def _test_files(self, cmd: str, cwd: Path) -> list[str]:
+        named = [w for w in re.findall(r"[\w./*?\[\]-]+\.py", cmd)]
+        found = [str(f.relative_to(cwd)) for w in named for f in cwd.glob(w)] if named else [
+            str(f.relative_to(cwd)) for f in cwd.rglob("test_*.py")
+            if not {".venv", "third_party", ".localmotive", "build"} & set(f.relative_to(cwd).parts)]
+        return sorted(set(found))
+
+    def _passed_once(self, cmd: str, cwd: Path, seconds: float) -> None:
+        if cwd != self.root:
+            return
+        f = self.state / "check-times.json"
+        try:
+            times = json.loads(f.read_text())
+        except (OSError, ValueError):
+            times = {}
+        times[hashlib.sha1(cmd.encode()).hexdigest()[:12]] = round(seconds, 1)
+        f.write_text(json.dumps(times))
+        if "pytest" in cmd:
+            g = self.state / "green.txt"
+            known = set(g.read_text().split()) if g.exists() else set()
+            g.write_text("\n".join(sorted(known | set(self._test_files(cmd, cwd)))) + "\n")
+
+    def check(self, task: Task, cwd: Path | None = None, cmd: str | None = None) -> tuple[bool, str]:
+        """Run the check. A failing test gets a second look only when its file has passed in an earlier
+        check (it guards old behaviour, it is not what this task is building): then the check is run
+        twice more and must pass both times. One pass out of two is not a pass."""
+        cwd, cmd = cwd or self.root, cmd or task.check
+        self.ensure_display()
+        began = time.monotonic()
+        ok, out = _run_check(cmd, cwd, self.limit(), self.mem)
+        if ok:
+            self._passed_once(cmd, cwd, time.monotonic() - began)
+            return ok, out
+        if "pytest" not in cmd or "[check killed" in out:
+            return ok, out
+        names = sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M)))
+        green = self.state / "green.txt"
+        known = set(green.read_text().split()) if green.exists() else set()
+        if not names or not all(n.split("::")[0] in known for n in names):
+            return ok, out
+        for _ in range(2):
+            ok2, out2 = _run_check(cmd, cwd, self.limit(), self.mem)
+            if not ok2:
+                return False, out2
+        self.log(f"[{task.id}] unreliable test: failed once, then passed twice on the same files: {', '.join(names)}")
+        f = self.state / "flaky.txt"
+        seen = set(f.read_text().split()) if f.exists() else set()
+        with f.open("a") as fh:
+            fh.write("".join(n + "\n" for n in names if n not in seen))
+        return True, out2
+
+    def _changed_since(self, base: str, paths: list[str], filt: str = "") -> list[str]:
+        """Files under `paths` that differ from `base`, in the work tree or in commits made since."""
+        cmd = ["git", "diff", "--name-only", "-z", *([f"--diff-filter={filt}"] if filt else []), base, "--", *paths]
+        out = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True).stdout
+        return [n for n in out.split("\0") if n]
+
+    def _untracked(self, paths: list[str]) -> list[str]:
+        out = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard", "--", *paths],
+                             cwd=self.root, capture_output=True, text=True).stdout
+        return [n for n in out.split("\0") if n]
+
+    def _put_back(self, base: str, names: list[str], untracked: list[str], where: str) -> None:
+        """Restore files to their state at `base`; what is removed or overwritten is kept under out/."""
+        keep = self.state / "out" / where
+        for name in names + untracked:
+            src = self.root / name
+            if src.is_file():
+                (keep / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, keep / name)
+        for name in names:
+            had = subprocess.run(["git", "cat-file", "-e", f"{base}:{name}"], cwd=self.root, capture_output=True).returncode == 0
+            if had:
+                subprocess.run(["git", "checkout", "-q", base, "--", name], cwd=self.root, capture_output=True)
+            else:
+                subprocess.run(["git", "rm", "-q", "-f", "--cached", "--", name], cwd=self.root, capture_output=True)
+                (self.root / name).unlink(missing_ok=True)
+        for name in untracked:
+            (self.root / name).unlink(missing_ok=True)
+
+    def confine(self, task: Task) -> None:
+        """A task that may only change certain paths: whatever else its sessions changed, staged or
+        committed is put back, so that source written by a planning session is not later judged
+        under another task's name."""
+        if not task.only:
+            return
+        scope = [".", ":!.localmotive", *[f":!{p}" for p in task.only]]
+        base = self.base(task)
+        names, new = self._changed_since(base, scope), self._untracked(scope)
+        if names or new:
+            self._put_back(base, names, new, "stray")
+            self.log(f"[{task.id}] put back files this task may not change: {', '.join((names + new)[:12])}")
+
+    def guard_tests(self, task: Task) -> str:
+        """A build task that changed or deleted existing tests: two reviewers must both find each change
+        justified, otherwise the tests are put back. Returns what to tell the next session, or ''."""
+        dirs = [d for d in self.proj.get("tests", ["tests"]) if (self.root / d).exists()]
+        base = self.base(task)
+        if task.free_tests or not dirs:
+            return ""
+        names = self._changed_since(base, dirs, "MDR")
+        if not names:
+            return ""
+        diff = subprocess.run(["git", "diff", base, "--", *names], cwd=self.root, capture_output=True,
+                              text=True, errors="replace").stdout[:40_000]
+        key = hashlib.sha1(diff.encode()).hexdigest()
+        cache = getattr(self, "_test_edits", {})
+        self._test_edits = cache
+        if key not in cache:
+            roles = ["review"] + ([self.second_reviewer()] if self.second_reviewer() else [])
+            schema = {"type": "object", "required": ["justified", "reason"],
+                      "properties": {"justified": {"type": "boolean"}, "reason": {"type": "string"}}}
+            votes = []
+            for role in roles:
+                try:
+                    votes.append(json.loads(ask_model(
+                        role, _TEST_EDIT, f"## Task\n{task.prompt[:6000]}\n\n## Changes to the tests\n```diff\n{diff}\n```",
+                        schema=schema, max_tokens=1200, fallback=False)))
+                except ValueError:
+                    votes.append({"justified": False, "reason": "this reviewer did not answer"})
+            cache[key] = (len(votes) >= 2 and all(v.get("justified") is True for v in votes),
+                          " / ".join(str(v.get("reason", ""))[:300] for v in votes))
+        fine, why = cache[key]
+        if fine:
+            self.log(f"[{task.id}] changed tests ({', '.join(names[:6])}); two reviewers find it justified: {why[:200]}")
+            return ""
+        self._put_back(base, names, [], "test-edits")
+        self.log(f"[{task.id}] changed tests ({', '.join(names[:6])}); not justified, put back: {why[:300]}")
+        return ("You changed existing tests (" + ", ".join(names[:8]) + "). Reviewers did not find that justified, "
+                "and the tests were put back: " + why[:600] + "\nTests are the contract. Make the program satisfy "
+                "them; if a test truly cannot be passed by any correct program, say exactly why in your last message.")
+
+    def base(self, task: Task) -> str:
+        """The commit at which work on this task began; kept across restarts, so the audit sees all of
+        the task's work, including what its sessions committed themselves."""
+        f = self.state / f"base-{task.id}.txt"
+        first = task.id not in getattr(self, "_based", set())
+        self._based = getattr(self, "_based", set()) | {task.id}
+        if f.exists() and first:
+            # Once per run: commits made since by the acceptance of other tasks, or by the owner, are
+            # not this task's work. The base moves past the last of them.
+            log = subprocess.run(["git", "log", "--format=%H %s", f"{f.read_text().strip()}..HEAD"],
+                                 cwd=self.root, capture_output=True, text=True).stdout.splitlines()
+            other = [ln.split(" ", 1)[0] for ln in log if re.match(r"\S+ (owner: |(?!" + re.escape(task.id)
+                                                                 + r":)[\w.-]+: done by )", ln)]
+            if other:
+                f.write_text(other[0])
+        if not f.exists():
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout.strip()
+            if not head:
+                return "HEAD"
+            f.write_text(head)
+        return f.read_text().strip() or "HEAD"
 
     def session(self, task: Task, prompt: str, cwd: Path | None = None, model: str | None = None,
                 cancel: threading.Event | None = None) -> str:
@@ -401,28 +662,47 @@ class _Run:
             prompt += (f"\n\n`{c}` is too large to attach ({lines} lines). It is in the project directory: "
                        "find what you need with grep and read only those line ranges.")
         attach = [f"@{c}" for c in names if c not in large]
-        if (cwd / ".localmotive" / "notes.md").exists() and not own:
-            attach.append("@.localmotive/notes.md")
+        notes = cwd / ".localmotive" / "notes.md"
+        if notes.exists() and not own:
+            # The notes only grow; a session gets the recent end, and is told where the rest is.
+            text = notes.read_text(errors="replace")
+            if len(text) > 16_000:
+                cut = text[-14_000:]
+                (cwd / ".localmotive" / "notes-recent.md").write_text(
+                    "<!-- The most recent notes. Older ones are in .localmotive/notes.md: grep there. -->\n"
+                    + cut[cut.find("\n") + 1:])
+                attach.append("@.localmotive/notes-recent.md")
+            else:
+                attach.append("@.localmotive/notes.md")
         if self.proj.get("map", False):
             (cwd / ".localmotive" / "MAP.md").write_text(build_map(cwd) + "\n")
             attach.append("@.localmotive/MAP.md")
+        self.ensure_display()
+        began = time.monotonic()
         code, pout, perr = _run([self.pi, "-e", _ext_path(), "--model", model or self.model, "--no-session", "-nc",
                                  "-p", *attach, prompt], cwd, task.timeout_s, self.mem,
                                 env={**_env(), "LOCALMOTIVE_CHECK": task.check,
-                                     "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.check_timeout))}, cancel=cancel)
+                                     "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.limit()))}, cancel=cancel)
         (cwd / ".localmotive").mkdir(exist_ok=True)
         (cwd / ".localmotive" / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
         if code is None and not (cancel and cancel.is_set()):
             self.log(f"[{task.id}] agent stopped after {task.timeout_s:.0f}s ({model or self.model})")
-        # The agent printed nothing and left an error: the model never answered (bad request, endpoint
-        # down). Retrying the task cannot help, and its check must not be read as the model's result.
-        if code not in (0, None) and not pout.strip() and perr.strip():
+        # The agent ended at once, printed nothing and left an error: the model never answered (bad
+        # request, endpoint down). A session cut off after long work is an ordinary failed attempt. Retrying the task cannot help, and its check must not be read as the model's result.
+        if code not in (0, None) and not pout.strip() and perr.strip() and time.monotonic() - began < 90:
             return perr.strip().splitlines()[-1][:300]
         return ""
 
     # --- racing: the same attempt on several models at once, first passing check wins ----
     def racers(self, task: Task) -> list[str]:
         if task.free_tests:
+            return []
+        # A project that is checked on the display has one screen: lanes that each open the program's
+        # window at the same time look at one another's windows, so every check fails. One lane then.
+        if any(p.get("window") for p in load_probes(self.root)):
+            if not getattr(self, "_screen_note", False):
+                self._screen_note = True
+                self.log("not racing: this project is checked on the screen (a screen probe), which lanes cannot share")
             return []
         names = self.proj.get("racers")
         if names is None:
@@ -490,8 +770,11 @@ class _Run:
 
     def checked(self, task: Task, cwd: Path | None = None) -> tuple[bool, str]:
         """The check, plus: when it already passed before the task began, a tree with no change is not a pass."""
+        if cwd is None:
+            self.protect()
         ok, out = self.check(task, cwd)
-        if ok and self.base_print and _fingerprint(cwd or self.root) == self.base_print:
+        if ok and self.base_print and _fingerprint(cwd or self.root) == self.base_print and not (
+                cwd is None and self._changed_since(self.base(task), [".", ":!.localmotive", ":!*.lock", ":!*.png"])):
             return False, _NO_CHANGE
         return ok, out
 
@@ -505,21 +788,36 @@ class _Run:
         if not was or not load_probes(self.root):
             return ""
         self.protect()
-        bad = [r for r in run_probes(self.root, only=was) if r["ok"] is False]
+        self.ensure_display()
+        results = run_probes(self.root, only=was)
+        blind = [r for r in results if r["ok"] is None]
+        if blind:
+            raise SystemExit("stopped: the owner's check `" + blind[0]["id"] + "` could not be judged ("
+                             + blind[0]["why"][:200] + "). Nothing is accepted unseen; fix that and rerun.")
+        bad = [r for r in results if r["ok"] is False]
         return "\n\n".join(f"Probe `{r['id']}`: {r['why']}" for r in bad)
 
     def protect(self) -> None:
         """What the owner supplied is put back as committed: sessions must not adjust it to pass."""
+        ref = self.state / "owner-ref"
+        at = ref.read_text().strip() if ref.exists() else "HEAD"
         for name in ("probes.toml", "samples", "probes"):
             if (self.root / name).exists():
-                subprocess.run(["git", "checkout", "-q", "HEAD", "--", name], cwd=self.root, capture_output=True)
+                subprocess.run(["git", "checkout", "-q", at, "--", name], cwd=self.root, capture_output=True)
 
     def final_probes(self) -> list[dict]:
         """All probes, at the end of a build; remembers which pass so that later tasks may not break them."""
         if not load_probes(self.root):
             return []
         self.protect()
-        results = run_probes(self.root)
+        mine, real = os.environ.get("DISPLAY"), os.environ.get("LOCALMOTIVE_REAL_DISPLAY")
+        if real:                       # the last look is at the screen the owner looks at
+            os.environ["DISPLAY"] = real
+        try:
+            results = run_probes(self.root)
+        finally:
+            if real and mine:
+                os.environ["DISPLAY"] = mine
         state = self.probe_state()
         state.update({r["id"]: True for r in results if r["ok"]})
         state.update({r["id"]: False for r in results if r["ok"] is False})
@@ -528,36 +826,70 @@ class _Run:
 
     def second_reviewer(self) -> str:
         roles = [r.strip() for r in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",") if r.strip()]
-        return next((r for r in roles if r != "review"), "coder")
+        return next((r for r in roles if r not in ("review", "coder")), "")
 
-    def audit(self, task: Task, role: str = "review") -> str:
+    def audit(self, task: Task, role: str = "review") -> tuple[str, str]:
         """After the check passes: does the change build what the task asks, or only satisfy the tests?
-        Returns what is missing, or '' when the work stands (or nobody could judge)."""
+        Returns ("done", ""), ("missing", what) or ("unjudged", why). The same diff is not asked twice."""
         _git(self.root, "add", "-A", "-N", "--", ".", ":!.localmotive")
-        diff = subprocess.run(["git", "diff", "HEAD", "--", ".", ":!.localmotive", ":!*.lock", ":!third_party",
-                               f":!{os.path.relpath(self.path, self.root)}"],
-                              cwd=self.root, capture_output=True, text=True, errors="replace").stdout
+        r = subprocess.run(["git", "diff", self.base(task), "--", ".", ":!.localmotive", ":!*.lock", ":!third_party",
+                            ":!*.png", f":!{os.path.relpath(self.path, self.root)}"],
+                           cwd=self.root, capture_output=True, text=True, errors="replace")
+        diff = r.stdout
+        if r.returncode != 0:
+            return "unjudged", "git diff failed: " + r.stderr[-200:]
         if not diff.strip():
-            return ""
+            return "unjudged", "the task changed no file since it began"
+        if not role:
+            return "unjudged", "no second reviewer is configured"
         if len(diff) > 60_000:
             diff = diff[:45_000] + "\n... (diff cut) ...\n" + diff[-15_000:]
+        key = role + hashlib.sha1((task.prompt + diff).encode()).hexdigest()
+        cache = getattr(self, "_audits", {})
+        self._audits = cache
+        if key in cache:
+            return cache[key]
         reply = ask_model(role, _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
                           schema={"type": "object", "required": ["done", "missing"],
                                   "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}},
                           max_tokens=1500, fallback=False)
         try:
             verdict = json.loads(reply)
-        except ValueError:
+            done = verdict["done"]
+        except (ValueError, KeyError, TypeError):
+            return "unjudged", f"reviewer `{role}` gave no usable answer"
+        cache[key] = ("done", "") if done is True else ("missing", str(verdict.get("missing", "")).strip()[:1500])
+        return cache[key]
+
+    def audited(self, task: Task) -> str:
+        """The audit with its rule: a finding goes back to the programmer only when two reviewers share it
+        (one reviewer alone was wrong often enough to cost hours). Returns the finding, or ''."""
+        state, missing = self.audit(task)
+        if state == "unjudged":
+            self.log(f"[{task.id}] not audited: {missing}")
             return ""
-        return "" if verdict.get("done", True) else str(verdict.get("missing", "")).strip()[:1500]
+        if state == "done":
+            return ""
+        state2, second = self.audit(task, role=self.second_reviewer())
+        if state2 == "missing":
+            return missing + "\nSecond reviewer: " + second
+        self.log(f"[{task.id}] one reviewer finds the work incomplete, " + (
+            "the second does not" if state2 == "done" else f"and no second opinion could be had ({second})")
+            + f"; accepted. The finding: {missing[:300]}")
+        with (self.state / "notes.md").open("a") as f:
+            f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted although one reviewer "
+                    f"found it incomplete: {missing[:400]}\n")
+        return ""
 
     def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
         """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
         ok, out, attempt = False, "", 0
+        self.base(task)
         # Unfinished work from an interrupted run: tell the first attempt how its check fails.
         dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=self.root,
                                capture_output=True, text=True).stdout.strip()
-        leftover = self.check(task)[1] if dirty else ""
+        l_ok, l_out = self.check(task) if dirty else (True, "")
+        leftover = "" if l_ok else l_out
         review = _critique(self.root, task, self.log) if task.critique else ""
         rules = _RULES if not task.free_tests else _RULES.replace(
             "- Do not change, delete or skip existing tests to make them pass. Fix the code.\n", "")
@@ -566,7 +898,9 @@ class _Run:
         prepass = not task.free_tests and not dirty and self.check(task)[0]
         before_print = ""
         for attempt in range(1, task.attempts + 1):
-            self.base_print = _fingerprint(self.root) if prepass and attempt < task.attempts else ""
+            # One session may be sent back for changing nothing; a second one that also finds nothing to
+            # do is believed (a stage whose work an earlier stage already did).
+            self.base_print = _fingerprint(self.root) if prepass and attempt < min(task.attempts, 2) else ""
             prompt = f"Task `{task.id}`:\n{task.prompt}\n\n" + rules.format(check=task.check)
             if prepass:
                 prompt += ("\n\nThe check for this task already passes before any work: it only guards against "
@@ -611,24 +945,29 @@ class _Run:
                 if dead:
                     self.log(f"[{task.id}] the model did not answer: {dead}")
                     raise SystemExit(f"stopped: {self.model} did not answer ({dead}). Fix the endpoint and rerun.")
+                self.confine(task)
                 ok, out = self.checked(task)
-            if ok and not task.free_tests and self.proj.get("audit", True):
-                missing = self.audit(task)
-                if missing and attempt >= task.attempts:
-                    # Last attempt: a second reviewer decides. If both find the work faked, the task fails
-                    # with the finding as its output, so that recovery splits it instead of accepting it.
-                    second = self.audit(task, role=self.second_reviewer())
-                    if not second:
-                        self.log(f"[{task.id}] audit finding not confirmed by a second reviewer; accepted")
-                        with (self.state / "notes.md").open("a") as f:
-                            f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted "
-                                    f"although one reviewer found it incomplete: {missing[:400]}\n")
-                        missing = ""
-                    else:
-                        missing += "\nSecond reviewer: " + second
+                edits = self.guard_tests(task)
+                if edits:
+                    ok, out = self.checked(task)
+                    if not ok:
+                        out = edits + "\n\nEnd of the check output with the tests as they were:\n" + out[-3000:]
+            regress = self.proj.get("regress")
+            if ok and regress and not task.free_tests and _fail_fast(regress) != task.check:
+                # The task's own check is narrow and fast; everything else is run once, here.
+                ok, rout = self.check(task, cmd=_fail_fast(regress))
+                if not ok:
+                    self.log(f"[{task.id}] its own check passes, but the full check fails")
+                    out = (f"{_ACCEPTED_BUT} the full check of the project (`{regress}`) fails: this "
+                           f"task broke something that worked. End of its output:\n{rout[-3500:]}")
+                    if attempt >= task.attempts:
+                        break
+                    continue
+            if ok and (task.audit or not task.free_tests) and self.proj.get("audit", True):
+                missing = self.audited(task)
                 if missing:
-                    self.log(f"[{task.id}] check passes, but the audit finds the work incomplete: {missing[:300]}")
-                    ok, out = False, ("The check passes, but a reviewer who compared the task with the changes "
+                    self.log(f"[{task.id}] check passes, but two reviewers find the work incomplete: {missing[:300]}")
+                    ok, out = False, (f"{_ACCEPTED_BUT} reviewers who compared the task with the changes "
                                       "found that the work is not really done:\n" + missing +
                                       "\nBuild what is missing; do not merely report it.")
                     if attempt >= task.attempts:
@@ -637,8 +976,8 @@ class _Run:
             if ok and not task.free_tests:
                 broken = self.regressions()
                 if broken:
-                    self.log(f"[{task.id}] check passes, but it broke what worked before: {broken[:300]}")
-                    ok, out = False, ("The check passes, but the program no longer does something it did "
+                    self.log(f"[{task.id}] check passes, but it broke what worked before: {broken[:1500]}")
+                    ok, out = False, (f"{_ACCEPTED_BUT} the program no longer does something it did "
                                       "before this task, as the owner's own checks show. These are run "
                                       "outside the tests and cannot be edited. Find what your change broke "
                                       "and repair it:\n" + broken)
@@ -661,6 +1000,8 @@ class _Run:
     # --- recovery: when a task has used all its attempts ---------------------------------
     def dispute(self, task: Task, out: str) -> bool:
         """Ask the reviewer whether the tests or the code are at fault; repair the tests if it is them."""
+        if out.startswith(_ACCEPTED_BUT) or out == _NO_CHANGE:
+            return False                 # the tests pass: they are not what stands in the way
         files = _files_in_check(self.root, task.check)
         text = (f"Task:\n{task.prompt}\n\nCheck command: {task.check}\n\nEnd of its output after "
                 f"{task.attempts} failed attempts:\n{out[-5000:]}\n\n"
@@ -687,6 +1028,9 @@ class _Run:
             "contradicts the specification or expects a miscalculated value, correct that test and say so "
             "in a comment next to it. Change nothing else in the tests and never weaken a test that agrees "
             "with the specification. Then finish the task."))
+        if ok and (self.audited(task) or self.regressions()):
+            self.log(f"[{task.id}] the tests were corrected, but the work does not pass the audit or the owner's checks")
+            return False
         return ok
 
     def split(self, task: Task, out: str) -> bool:
@@ -756,6 +1100,66 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         _git(root, "add", "--", *owned)
         _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost", "commit", "-q",
              "-m", "owner: probes and samples", "--", *owned)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        if head:
+            (run.state / "owner-ref").write_text(head)
+    # Stopping the runner (systemctl stop, a kill) must also end the session it is waiting for.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    _sweep_orphans(log)
+    run.display = _own_display(proj, log)
+    try:
+        return _run_tasks(run, path, only, recover, log)
+    finally:
+        _close_display(run.display)
+        run.display = None
+
+
+def _close_display(proc) -> None:
+    """End the private display and point DISPLAY back at the owner's: the next plan of the same
+    process must not inherit the name of a display that is gone."""
+    if proc:
+        proc.terminate()
+    real = os.environ.pop("LOCALMOTIVE_REAL_DISPLAY", "")
+    if proc and real:
+        os.environ["DISPLAY"] = real
+
+
+def _sweep_orphans(log) -> None:
+    """Sessions of a runner that no longer exists keep running in their scopes (and keep opening
+    windows and editing files). End them before starting."""
+    out = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--no-legend", "--plain",
+                          "localmotive-*.scope"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        m = re.match(r"localmotive-(\d+)-\d+\.scope$", unit)
+        if m and int(m.group(1)) != os.getpid() and not Path(f"/proc/{m.group(1)}").exists():
+            subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", unit], capture_output=True)
+            log(f"ended a session left behind by an earlier run ({unit})")
+
+
+def _own_display(proj: dict, log):
+    """Tests, checks and sessions get a display of their own, so that they neither depend on nor
+    disturb the desktop the owner is working on. `display = "real"` in [project] turns that off."""
+    if proj.get("display", "private") == "real" or os.environ.get("LOCALMOTIVE_DISPLAY") == "real":
+        return None
+    from .screen import private_display
+    if os.environ.get("LOCALMOTIVE_REAL_DISPLAY"):          # never nest a private display in a private one
+        os.environ["DISPLAY"] = os.environ.pop("LOCALMOTIVE_REAL_DISPLAY")
+    got = private_display()
+    if not got:
+        if os.environ.get("DISPLAY") and shutil.which("Xephyr"):
+            log("could not start a private display; tests and sessions use the owner's screen")
+        return None
+    os.environ["LOCALMOTIVE_REAL_DISPLAY"] = os.environ.get("DISPLAY", "")
+    os.environ["DISPLAY"] = got[1]
+    log(f"tests and sessions use their own display {got[1]} (a nested X server, no window manager); "
+        "the owner's screen is only used for the final probes")
+    return got[0]
+
+
+def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) -> int:
+    root, proj = run.root, run.proj
     i = 0
     while i < len(run.tasks):
         task = run.tasks[i]
@@ -800,7 +1204,8 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         if not ok and recover and not task.free_tests:
             if run.dispute(task, out):
                 ok, how = True, " after the tests were corrected"
-            elif sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 3 \
+            elif not out.startswith(_ACCEPTED_BUT) and out != _NO_CHANGE \
+                    and sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 3 \
                     and run.split(task, out):
                 usage, _ = _tokens_since(root, offset)
                 with run.journal.open("a") as f:
@@ -825,6 +1230,7 @@ def run_plan(path: Path, only: str | None = None, pi_bin: str | None = None, log
         _git(root, "add", "-A")
         _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost",
              "commit", "-q", "-m", f"{task.id}: done by {run.last_winner} in {attempt} attempt(s){how}")
+        (run.state / f"base-{task.id}.txt").unlink(missing_ok=True)
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")

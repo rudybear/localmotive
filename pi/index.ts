@@ -192,6 +192,17 @@ export default async function (pi: ExtensionAPI) {
   pi.on("tool_call", async (e: any, ctx) => {
     toolCalls++;
     if (e.toolName === "bash" && BASH_TIMEOUT > 0 && !e.input.timeout) e.input.timeout = BASH_TIMEOUT;
+    // `pkill -f PATTERN` matches whole command lines: a pattern that is part of the project's path also
+    // matches the runner, this agent and its shell, and has ended a whole build that way.
+    if (e.toolName === "bash" && /\b(pkill|killall)\b[^;&|\n]*\s(-[a-zA-Z]*[fr]\b|--full\b|--regexp\b)|\bpgrep\b[^;&\n]*\s(-[a-zA-Z]*f\b|--full\b)[^;&\n]*\|[^;&\n]*\bkill\b/.test(String(e.input?.command ?? ""))) {
+      return {
+        block: true,
+        reason:
+          "Not run: `pkill -f` (and `killall -r`) match whole command lines, so they also kill the runner that " +
+          "started you, and your own shell, whose command lines contain the project's path. Kill by exact " +
+          "program name (`pkill -x NAME`) or by the process ids you started (`kill PID`).",
+      };
+    }
     if (!GUARDS) return;
     if (handoff && toolCalls - handoff > 6) {
       ctx.abort();

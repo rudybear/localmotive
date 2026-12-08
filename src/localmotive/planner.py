@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 
 from .proc import run
-from .work import load_plan
+from .work import load_plan, load_probes
 
 _TOOLS = ["gcc", "g++", "clang", "clang++", "cmake", "ninja", "make", "meson", "pkg-config", "python3", "uv",
           "pip", "node", "npm", "cargo", "rustc", "go", "java", "javac", "dotnet", "zig", "git", "curl", "wget",
@@ -94,23 +94,20 @@ imply by convention even though the request does not spell it out: for a named f
 parts of the format such a program must honour; for a named technique, all of its standard
 components and the inputs it needs; what any user of such a program takes for granted.
 
-- Read the request as addressed to a complete program of its kind, not to the present state of
-  this one. Whatever the named technique consumes in real-world files is expected: for a material
-  model, every map and factor the format defines for it and the vertex data it needs; for a
-  lighting method, its inputs and all of its terms.
+{scope}
 - Do not open SPEC.md, the source or any other file. Do not consider how hard anything is, what
   this machine has, or what an existing program or its specification leaves out; that comes later.
   The list says what is wanted, never what is left out.
-- Format: one line each, `- E-1 — text`, between 12 and 40 lines, most important first, each
+- Format: one line each, `- E-1 — text`, between {lo} and 40 lines, most important first, each
   concrete enough that one could check whether a program has it. Nothing else in the file.
 - This session only writes that file."""
 
 _EXPECT_ASK = """The owner's request is {where}. The other file lists what an expert expects of a program
-that fulfils the request. List what is missing from the list, at most 15 points, numbered: standard
+that fulfils the request. List what is missing from the list, at most {cap} points, numbered: standard
 components of the techniques the request names, parts of the formats it names, inputs real-world
 files of that kind carry, things any user would take for granted. Also name entries that are weaker
 than what the owner's words mean, and entries that exclude, postpone or make optional something
-the words imply. Do not comment on difficulty."""
+the words imply. Do not comment on difficulty.{limit}"""
 
 _EXPECT_REVISE = """Revise `{file}`. A reviewer compared it with the owner's request; the notes are below. Add
 each point that holds as a new `- E-n — text` line and strengthen entries the reviewer found
@@ -129,12 +126,31 @@ def _expect_file(project: Path) -> str:
     return f".localmotive/expectations-c{ch['n']}.md" if ch else ".localmotive/expectations.md"
 
 
+_SCOPE_NEW = """- Read the request as addressed to a complete program of its kind, not to the present state of
+  this one. Whatever the named technique consumes in real-world files is expected: for a material
+  model, every map and factor the format defines for it and the vertex data it needs; for a
+  lighting method, its inputs and all of its terms."""
+
+_SCOPE_CHANGE = """- This is a change to a program that exists. The list is as long as the request: one line for each
+  thing the owner asks, in the owner's sense, and a line for something the words imply only where
+  the owner would call the change unfinished without it. Do not add features, safeguards or
+  options the request does not ask for: every line becomes specification, tests and build work,
+  and a small request must stay a small job."""
+
+_LIMIT_CHANGE = """ This is a change to an existing program: name only what the owner would miss when
+trying the finished change, not what would make it more complete. If nothing is missing, say so."""
+
+
 def _expect_tasks(prefix: str, file: str, where: str) -> list[str]:
     only_goal = '[[task]]\ncontext = ["GOAL.md"]\n'
+    change = bool(prefix)
     return [_task(prefix + "expectations", "localmotive verify expectations --dir .",
-                  _EXPECT.format(file=file, where=where)).replace("[[task]]\n", only_goal, 1),
+                  _EXPECT.format(file=file, where=where, lo=3 if change else 12,
+                                 scope=_SCOPE_CHANGE if change else _SCOPE_NEW)).replace("[[task]]\n", only_goal, 1),
             _task(prefix + "expectations-review", "localmotive verify expectations --dir .",
-                  _EXPECT_REVISE.format(file=file), (["GOAL.md", file], _EXPECT_ASK.format(where=where))
+                  _EXPECT_REVISE.format(file=file),
+                  (["GOAL.md", file], _EXPECT_ASK.format(where=where, cap=5 if change else 15,
+                                                         limit=_LIMIT_CHANGE if change else ""))
                   ).replace("[[task]]\n", only_goal, 1)]
 
 
@@ -216,6 +232,16 @@ _TEST_RULES = """- Tests are pytest files under `tests/` that drive the built pr
   expected value from the spec in a comment next to it. Allow for rounding with a small tolerance
   unless the spec demands exact bytes.
 - A test must not be able to pass before its feature exists.
+- Assert what the criterion states and nothing incidental. Not: that `git status` is clean, that
+  stderr is empty, an exact pointer position, the text of source files or of SPEC.md, the output of
+  `localmotive verify`, that no other process exists. Such assertions fail correct programs.
+- A test must not depend on another test having run, and writes its files under pytest's
+  `tmp_path`, never under fixed names in /tmp.
+- A threshold (pictures "equal" or "different", a tolerance) comes from a measurement you made:
+  the value for a pair that must match and for the nearest pair that must not, both written in a
+  comment, the threshold well between them.
+- Wait for conditions (the window exists, the picture stopped changing) with a time limit; do not
+  sleep for fixed times.
 - Do not implement the program. Keep each write under 250 lines."""
 
 _HELPERS = """Write the shared support code for the acceptance tests of SPEC.md; the test files
@@ -231,8 +257,10 @@ themselves are written by later sessions, one build stage each, and all of them 
 """ + _TEST_RULES
 
 _STAGE_TESTS = """Write `tests/test_{num:02d}_<short_name>.py`: the acceptance tests for build stage {num} of
-SPEC.md. Cover exactly these criteria, each in at least one test whose docstring contains its
-label: {criteria}.
+SPEC.md. Cover exactly these criteria: {criteria}. The label of every criterion must be in the
+docstring of a test that checks it. One test may check several criteria that the same run of the
+program settles: starting the program is the expensive part, so share runs, and do not test the
+same thing twice.
 
 - Read those criteria and the Behaviour they refer to in SPEC.md, and read `tests/helpers.py`
   first. Use the helpers; add to them when something is missing (do not break what other test
@@ -249,6 +277,8 @@ value that contradicts the spec or is miscalculated (redo the arithmetic); a tes
 behaviour the spec does not define; a test that could pass without the feature being implemented, above all one that
 only reads what the program reports about itself (a field in a report, a printed line) where it
 could measure the produced output (the file, the pixels, the values);
+a test of something the program shows a person (a window, a page) that never looks at what is really
+shown (a capture of the screen) and accepts an exit code, a frame count or the program's own buffer;
 acceptance criteria with no test; helper code that builds an invalid input; a test in the file
 for stage k (`test_0k_...`) that can only pass once a later build stage exists. Name the test function
 for each point and say what the correct expectation is."""
@@ -324,7 +354,28 @@ def write_bootstrap(project: Path, goal: Path, model: str = "localmotive/coder")
     return path
 
 
+_SCREEN_NOTE = (
+    "\n- This program shows its result in a window, and the owner checks the window on the real display. "
+    "A test of what the window shows must capture the display, not read the program's own buffer, saved "
+    "picture or report. Capture with `localmotive screen --id <X11 window id> --out file.png` (or "
+    "`--title <window title>`); it exits 0 and writes a PNG of the window's area. It first brings the "
+    "window to the front: other windows are open on this desktop, and a plain `import -window` of a "
+    "covered window returns the window that covers it. Tests and sessions run on a display of their "
+    "own (a nested X server; `DISPLAY` is already set to it): nothing else is on it, and it has no window "
+    "manager, so windows have no frame and no window-manager behaviour exists (no activation, no "
+    "`_NET_CLIENT_LIST`, no interactive resize). Find the program's window by the process id you started, "
+    "and give it the keyboard focus yourself (`XSetInputFocus`) before sending keys. A test of how the window answers the mouse must "
+    "use the real mouse: `localmotive screen --id <id> --drag x1,y1,x2,y2 [--button N] [--out file.png]` "
+    "drags the real pointer inside the window (fractions 0..1 of its width and height; it puts the "
+    "pointer back, and with --out captures the display after the drag). Run one window of the program at a time, and "
+    "close it before the test ends.")
+
+
 def _samples_note(project: Path) -> str:
+    return _files_note(project) + (_SCREEN_NOTE if any(p.get("window") for p in load_probes(project)) else "")
+
+
+def _files_note(project: Path) -> str:
     """Real input files the owner put in `samples/`: specifications and tests must use them."""
     d = project / "samples"
     names = sorted(f.name for f in d.iterdir() if f.is_file()) if d.is_dir() else []
@@ -337,11 +388,15 @@ def _samples_note(project: Path) -> str:
             "output itself (its values, its pixels), never only a field the program reports about itself.")
 
 
-def _task(tid: str, check: str, prompt: str, critique: tuple[list[str], str] | None = None) -> str:
-    t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\nprompt = \'\'\'\n{prompt}\n\'\'\'\n"
+def _task(tid: str, check: str, prompt: str, critique: tuple[list[str], str] | None = None,
+          only: list[str] | None = None, stages: list[int] | None = None) -> str:
+    t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\n"
+    if only:
+        t += "only = [" + ", ".join(f'"{o}"' for o in only) + "]\n"
+    t += f"prompt = \'\'\'\n{prompt}\n\'\'\'\n"
     if critique:
         files = ", ".join(f'"{f}"' for f in critique[0])
-        t += f"[task.critique]\nfiles = [{files}]\nask = \'\'\'\n{critique[1]}\n\'\'\'\n"
+        t += f"[task.critique]\n" + (f"stages = {list(stages)}\n" if stages else "") + f"files = [{files}]\nask = \'\'\'\n{critique[1]}\n\'\'\'\n"
     return t
 
 
@@ -407,8 +462,12 @@ The experiments are done: do not run any, and look nothing up.
 1. In SPEC.md, section `## Build stages`: stages S1 to S{last_stage} are built and stay as they
    are. Add new stages numbered from S{next_stage}, each one line or two written as
    `- S{next_stage} — title: what it adds and what the program can do and report once it is built`.
-   Between 3 and 10 stages, each small enough for one session of a few hundred lines, the hardest
-   parts cut finest, ordered so that each can be tested when only it and the earlier ones exist.
+   As few stages as the change needs, from 1 to 10. Every stage costs a specification, a test file
+   and a build session, so a change one programmer would make in one sitting (one feature, up to
+   a few hundred new lines) is ONE stage, and its tests belong to that stage, never to a stage of
+   their own. Add a stage only for a part that is itself a few hundred lines and can be built and
+   tested before the rest exists; order them so each can be tested when only it and the earlier
+   ones exist.
 2. In SPEC.md, section `## Out of scope`: remove everything the expectations now ask for.
 3. In `{ex}`: append to every line the new stage that delivers it, as ` => S{next_stage}`. Every
    entry must be delivered. Only an entry that cannot work on this machine at all may get
@@ -432,7 +491,10 @@ It must deliver these expectations of the owner, in full:
   the same numbers: formulas, conventions, units, defaults, edge cases, what the report says.
 - Add acceptance criteria at the end of `## Acceptance criteria`, numbered after the highest
   AC number now in SPEC.md and written as `- AC-n [S{num}] — text`: at least one for each
-  expectation above and at least three in all. Most must pin the substance with a concrete small
+  expectation above and at least three in all. A criterion states one observable result in one
+  or two sentences; it is not a test script (no step lists, no file names, no machine details),
+  and two criteria that the same observation settles are one criterion. Aim for at most eight
+  for this stage. Most must pin the substance with a concrete small
   input and the exact output values worked out from the formulas; all must be checkable by a
   script when only stages up to S{num} are built.
 - If this stage alters the expected result of an existing criterion, delete that criterion and
@@ -470,9 +532,12 @@ and its own task text, so the text must stand on its own.
 - Each task: `id`, `check`, `prompt` (what to build, which SPEC sections define it, which source
   files it will have to change, which test file to read first, what to leave for later tasks,
   and the pitfalls you can foresee).
-- Each check builds, then runs that stage's test file and every earlier test file, so nothing
-  regresses, for example `./build.sh && uv run pytest -q -x tests/test_01_a.py tests/test_02_b.py`.
-  The last task's check runs all of them: `./build.sh && uv run pytest -q`.
+- Each check builds, then runs only that stage's own test file, for example
+  `./build.sh && uv run pytest -q -x tests/test_{next_stage:02d}_name.py`. It is run many times, so
+  it must be quick.
+- In the `[project]` table add (or keep) the line `regress = "./build.sh && uv run pytest -q -x"`:
+  the whole suite. The runner runs it once each time a task's own check has passed, and a task
+  that breaks an earlier test is not accepted.
 - Verify with `localmotive verify plan --dir .` before you stop."""
 
 
@@ -549,7 +614,8 @@ def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
                                + _samples_note(project)))
     parts.append(_task(f"c{n}-spec-review", "localmotive verify spec --dir .", _SPEC_REVISE.replace(
         "under 600 lines", f"under {ch["spec_lines"] + 1500} lines"),
-        (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT)))
+        (["GOAL.md", ".localmotive/environment.md", ex, "SPEC.md"], _CH_SPEC_REVIEW_ASK + _REVIEW_EXPECT),
+        stages=[k for k in stage_numbers((project / "SPEC.md").read_text()) if k > ch["last_stage"]]))
     path = project / ".localmotive" / f"change{n}s.toml"
     path.write_text("\n".join(parts))
     return path
@@ -596,16 +662,25 @@ def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
              'attempts = 3\ntimeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n']
     extra = ("\n- This is a change to an existing program: tests/helpers.py and the earlier test files exist. "
              "If an earlier test file still has a test for a criterion that SPEC.md no longer contains, "
-             "delete that test.") + _samples_note(project)
+             "delete that test."
+             "\n- The program is built as it was before this change. Before you stop, run your new test file "
+             "against it. Every new test must fail, and fail because the feature is missing (the program "
+             "rejects the new option, the output does not change). A test that passes, or that stops for "
+             "another reason (a helper called wrongly, a window not found, a time limit in the test's own "
+             "machinery), is wrong: correct it now, while it is cheap. In your last message list each test "
+             "with the reason it failed.") + _samples_note(project)
     for num, labels in criteria_by_stage(spec).items():
         if num > ch["last_stage"]:
             parts.append(_task(f"c{n}-tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
                                _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + extra))
     new_files = [f"tests/test_{num:02d}_*.py" for num in stage_numbers(spec) if num > ch["last_stage"]]
     parts += [_task(f"c{n}-tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
-                    (["SPEC.md", "tests/helpers.py", *new_files], _TESTS_REVIEW_ASK)),
+                    (["SPEC.md", *new_files, "tests/helpers.py"], _TESTS_REVIEW_ASK),
+                    stages=[k for k in stage_numbers(spec) if k > ch["last_stage"]]),
               _task(f"c{n}-plan", "localmotive verify plan --dir .",
-                    _CH_PLAN.format(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1))]
+                    _CH_PLAN.format(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1)
+                    + "\n- This session writes plan.toml only. Any other file it changes is put back.",
+                    only=["plan.toml"])]
     path = project / ".localmotive" / f"change{n}b.toml"
     path.write_text("\n".join(parts))
     return path
@@ -715,8 +790,9 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         if not f.exists():
             return [f"{_expect_file(project)} does not exist"]
         n = len(re.findall(r"^- E-\d+ — ", f.read_text(), re.M))
-        if not 12 <= n <= 45:
-            bad.append(f"{n} lines written as `- E-1 — text`; expected 12 to 45")
+        lo = 3 if "-c" in f.name else 12
+        if not lo <= n <= 45:
+            bad.append(f"{n} lines written as `- E-1 — text`; expected {lo} to 45")
         neg = [ln.split(" ")[1] for ln in f.read_text().splitlines() if re.match(r"- E-\d+ ", ln) and re.search(
             r"out of scope|stays? out|remains? out|not (?:required|supported|needed)|per the spec|optional", ln, re.I)]
         if neg:
@@ -730,8 +806,8 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         gone = [f"S{k}" for k in range(1, ch["last_stage"] + 1) if k not in stages]
         if gone:
             bad.append("build stages that are already built have disappeared from Build stages: " + ", ".join(gone))
-        if not 2 <= len(fresh) <= 12:
-            bad.append(f"expected 3 to 10 new lines `- S{ch['last_stage'] + 1} — title: ...` in `## Build stages`; "
+        if not 1 <= len(fresh) <= 12:
+            bad.append(f"expected 1 to 10 new lines `- S{ch['last_stage'] + 1} — title: ...` in `## Build stages`; "
                        f"found {len(fresh)}")
         ef = project / _expect_file(project)
         lines = [ln for ln in ef.read_text().splitlines() if re.match(r"- E-\d+ ", ln)]
@@ -816,15 +892,15 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
                            "Restore each one; or, where this change really replaces the behaviour it described, "
                            "write `AC-n (replaced by AC-m)` in the subsection of the stage that replaces it.")
             fresh = [k for k in stages if k > ch["last_stage"]]
-            if not 2 <= len(fresh) <= 12:
-                bad.append(f"the change needs 2 to 10 new build stages numbered from S{ch['last_stage'] + 1}; "
+            if not 1 <= len(fresh) <= 12:
+                bad.append(f"the change needs 1 to 10 new build stages numbered from S{ch['last_stage'] + 1}; "
                            f"found {len(fresh)}")
             thin = [f"S{k}" for k in fresh if len(by_stage.get(k, [])) < 2]
             if thin:
                 bad.append("each new stage needs at least two acceptance criteria; too few for: " + ", ".join(thin))
             new_acs = sum(len(by_stage.get(k, [])) for k in fresh)
-            if new_acs < 8:
-                bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least 8 are needed "
+            if new_acs < min(8, 4 * len(fresh)):
+                bad.append(f"only {new_acs} acceptance criteria belong to the new stages; at least {min(8, 4 * len(fresh))} are needed "
                            "to pin the change down")
         ef = project / _expect_file(project)
         if ef.exists():
@@ -969,7 +1045,8 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
                            "built; make it run the test file (or `-k` selection) that this task must turn green")
             if len(t.prompt) < 80:
                 bad.append(f"task {t.id}: the prompt is too short to stand on its own")
-        runs_all = bool(tasks) and re.search(r"pytest(?!.*tests/test_)", tasks[-1].check) is not None
+        runs_all = bool(proj.get("regress")) or (
+            bool(tasks) and re.search(r"pytest(?!.*tests/test_)", tasks[-1].check) is not None)
         for f in sorted((project / "tests").glob("test_*.py")):
             if f"tests/{f.name}" not in covered and not runs_all:
                 bad.append(f"tests/{f.name} is not run by any task's check")

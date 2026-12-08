@@ -147,10 +147,47 @@ outside the tests:
 
 - **Probes** (`probes.toml` in the project, written by you): commands that run the program on real
   inputs from `samples/`. A probe may name a picture and say in words what it must show; a
-  vision-capable model in the fleet (`LOCALMOTIVE_VISION`, default `alt1,coder`) looks at it.
+  vision-capable model in the fleet (`LOCALMOTIVE_VISION`, default `coder,alt1`) looks at it.
   Probes run at the end of a build, and a probe that has passed once is run again after every
   accepted task: a task that breaks it is not accepted. Sessions cannot edit probes or samples;
   the runner restores them. `localmotive probes --dir D` runs them by hand.
+  The picture a probe failed on is kept in `.localmotive/out/probes/failed/` with the judge's words.
+- **A display of their own.** Sessions, checks and tests run on a nested X server (Xephyr) that the
+  runner starts and minimises: programs under test draw there and get mouse and keyboard there
+  (`localmotive screen --drag` moves that display's pointer). Tests neither depend on nor disturb
+  the desktop the owner is using; only the final probes look at the real screen. That display
+  has no window manager. `display = "real"` in `[project]` turns it off.
+- **Acceptance.** A task is accepted when its own check passes (narrow and quick: its stage's
+  tests), then the project's `regress` command (the whole suite) passes once, then the audit and
+  the owner's probes. The rules, each learned from a failure:
+  a failing test gets a second look only if its file has passed before, and then must pass twice
+  in a row (recorded in `.localmotive/flaky.txt`); the audit compares everything since the task
+  began, a finding goes back to the programmer only when two reviewers share it, the author is
+  never a reviewer, and an audit nobody could do is logged; a build task that changes existing
+  tests keeps the change only if two reviewers find it justified, otherwise the tests are put
+  back; the owner's probes and samples are restored before every check; a probe nobody could
+  judge stops the run; a task with `only = [...]` gets every other file put back; the check's
+  time limit follows the measured time of passing runs; stopping the runner ends its session,
+  and sessions left by a dead runner are ended at the next start.
+- **Size follows the request.** For a change to an existing program the expectations are as long
+  as the request (three lines suffice), a small change is one build stage, criteria are one or
+  two sentences, a test may cover several criteria in one run of the program, and new tests are
+  run against the existing build before any code is written, so a test that fails for a reason
+  of its own is corrected while that is cheap. Reviewers are given the stages under review, not
+  the first pages of the specification.
+- **Where the time went.** `localmotive timing --dir D [--task c6-]` shows, per task, how long the
+  model worked, how long tools ran inside sessions and the rest (the runner's checks, probes,
+  waiting), with context sizes and output speed, and names the waste it can see.
+  A *screen probe* checks what a windowed program really displays: give `start` (the command
+  that opens the window), `window` (its title) and `expect`. The runner starts the program,
+  brings the window to the front, captures that area of the display (X11: `xwininfo`, `import`)
+  and has the vision model judge the capture. With `drag = "x1,y1,x2,y2"` (fractions of the
+  window) it first drags the real mouse pointer inside the window, to check what the program
+  shows after the user acts; `localmotive screen --drag` gives tests the same. A program's own saved picture or report says
+  nothing about its window; a passing test suite did not notice a viewer whose window was never
+  drawn into.
+  A project with a screen probe is built by one lane at a time: models racing on copies would
+  each open the window on the same display and judge one another's windows.
 
   ```toml
   [[probe]]

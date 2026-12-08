@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 
 def _serve(a) -> int:
@@ -124,6 +125,54 @@ def _gaps(a) -> int:
     return 0
 
 
+def _screen(args) -> int:
+    from .screen import capture_shown, drag, find_window
+    wid = int(args.id, 0) if args.id else None
+    why = ""
+    if args.drag:
+        if wid is None:
+            found = find_window(args.title or "")
+            wid = found[0] if found else None
+        why = drag(wid, args.drag, args.button) if wid is not None else f"no window titled {args.title!r}"
+        if not why and args.out:
+            import time
+            time.sleep(args.wait)
+    if not why and args.out:
+        why = capture_shown(Path(args.out), wid, args.title)
+    elif not why and not args.drag:
+        why = "give --out, --drag or both"
+    if why:
+        print(why, file=sys.stderr)
+    return 1 if why else 0
+
+
+def _fingerprint_cmd(a) -> int:
+    from .work import _fingerprint
+    print(_fingerprint(Path(a.dir).resolve()))
+    return 0
+
+
+def _display(a) -> int:
+    """Run a command on a display of its own, as the runner does for sessions and checks."""
+    import os
+    import subprocess
+    from .screen import private_display
+    got = private_display(show=a.show)
+    if not got:
+        print("no private display (needs DISPLAY and Xephyr)", file=sys.stderr)
+        return 2
+    try:
+        return subprocess.run(a.command, env={**os.environ, "DISPLAY": got[1]}).returncode
+    finally:
+        got[0].terminate()
+
+
+def _timing(a) -> int:
+    from .timing import report
+    print(report(Path(a.dir).resolve(), a.task or ""))
+    return 0
+
+
 def _probes(a) -> int:
     from pathlib import Path
     from .work import run_probes
@@ -210,6 +259,30 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("probes", help="run the owner's probes (probes.toml) on a project and judge the results")
     s.add_argument("--dir", required=True)
     s.set_defaults(fn=_probes)
+
+    s = sub.add_parser("fingerprint", help="hash of a project's own files (used to tell whether a check ran on these files)")
+    s.add_argument("--dir", default=".")
+    s.set_defaults(fn=_fingerprint_cmd)
+
+    s = sub.add_parser("display", help="run a command on a display of its own (a nested X server), e.g. a project's window tests")
+    s.add_argument("--show", action="store_true", help="leave the nested display's window visible instead of minimised")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=_display)
+
+    s = sub.add_parser("timing", help="where a build's time went: model, tools, runner; context sizes; waste")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--task", help="only tasks whose id starts with this, e.g. c6-")
+    s.set_defaults(fn=_timing)
+
+    s = sub.add_parser("screen", help="capture what the display really shows in a window (brought to the front first)")
+    s.add_argument("--id", help="X11 window id (decimal or 0x...)")
+    s.add_argument("--title", help="window title, when no id is given")
+    s.add_argument("--out", help="write a PNG of the window's area of the display here")
+    s.add_argument("--drag", help="first drag the real mouse inside the window: x1,y1,x2,y2 as fractions "
+                   "(0..1) of its width and height, e.g. 0.3,0.5,0.7,0.5")
+    s.add_argument("--button", type=int, default=1, help="mouse button for --drag (1 left, 2 middle, 3 right)")
+    s.add_argument("--wait", type=float, default=1.0, help="seconds between the drag and the capture")
+    s.set_defaults(fn=_screen)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
     s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split", "gaps"])

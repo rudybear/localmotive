@@ -95,3 +95,9 @@ def rig(tmp_path):
 
 def msg(text, n=100, model="worker", **kw):
     return {"model": model, "max_tokens": n, "messages": [{"role": "user", "content": text}], **kw}
+
+
+@pytest.fixture(autouse=True)
+def _no_private_display(monkeypatch):
+    """Runner tests must not start a nested X server."""
+    monkeypatch.setenv("LOCALMOTIVE_DISPLAY", "real")
