@@ -154,6 +154,9 @@ def _git(project: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=project, capture_output=True)
 
 
+_PYTEST = r"(?<![\w./-])pytest(?![\w-])"
+
+
 def _fail_fast(check: str) -> str:
     """A pytest check stops at the first failure and runs the tests that failed last time, then the
     new test files, before the rest: a failing run ends in seconds instead of after the whole suite.
@@ -606,6 +609,34 @@ class _Run:
         with f.open("a") as fh:
             fh.write("".join(n + "\n" for n in names if n not in seen))
         return True, out2
+
+    def _collect(self, check: str) -> set[str]:
+        """The test ids a pytest check selects (its file arguments and -k expression included)."""
+        part = next((seg for seg in check.split("&&") if re.search(_PYTEST, seg)), "")
+        if not part:
+            return set()
+        # One -q prints the ids; a second (the check's own) would print only counts per file.
+        cmd = re.sub(_PYTEST, "pytest --collect-only -q", re.sub(r"\s-q+(?=\s|$)", " ", part), count=1)
+        ok, out = _run_check(cmd, self.root, 120, self.mem)
+        return {ln.strip() for ln in out.splitlines() if "::" in ln and " " not in ln.strip()}
+
+    def without_pending(self, task: Task, regress: str) -> str:
+        """The full check without the tests of tasks that are still to be built: the suite already
+        holds them (tests are written before the code), and no work on this task can make them pass."""
+        if not re.search(_PYTEST, regress):
+            return regress
+        done = {r["task"] for r in self.rows() if r.get("ok")}
+        after = self.tasks[next((i for i, t in enumerate(self.tasks) if t.id == task.id), len(self.tasks)) + 1:]
+        later = [t for t in after if not t.free_tests and t.id not in done and t.check != task.check]
+        if not later:
+            return regress
+        pending = set().union(*(self._collect(t.check) for t in later)) - self._collect(task.check)
+        if not pending:
+            return regress
+        self.log(f"[{task.id}] the full check leaves out {len(pending)} test(s) that later tasks build")
+        import shlex
+        return re.sub(_PYTEST, "pytest " + " ".join("--deselect " + shlex.quote(t) for t in sorted(pending)),
+                      regress, count=1)
 
     def _changed_since(self, base: str, paths: list[str], filt: str = "") -> list[str]:
         """Files under `paths` that differ from `base`, in the work tree or in commits made since."""
@@ -1067,9 +1098,10 @@ class _Run:
             regress = self.proj.get("regress")
             if ok and regress and not task.free_tests and _fail_fast(regress) != task.check:
                 # The task's own check is narrow and fast; everything else is run once, here.
-                ok, rout = self.check(task, cmd=_fail_fast(regress))
+                ok, rout = self.check(task, cmd=self.without_pending(task, _fail_fast(regress)))
                 if not ok:
-                    self.log(f"[{task.id}] its own check passes, but the full check fails")
+                    failed = ", ".join(sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+)", rout, re.M)))[:6])
+                    self.log(f"[{task.id}] its own check passes, but the full check fails: {failed or rout[-300:]}")
                     out = (f"{_ACCEPTED_BUT} the full check of the project (`{regress}`) fails: this "
                            f"task broke something that worked. End of its output:\n{rout[-3500:]}")
                     if attempt >= task.attempts:

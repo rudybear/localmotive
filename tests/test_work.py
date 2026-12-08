@@ -413,3 +413,22 @@ def test_a_reported_test_fault_goes_to_the_reviewers_at_once(tmp_path, monkeypat
     assert (proj / ".localmotive/n").read_text() == "xx"                  # one session, then the repair: not 3 + extra rounds
     assert any("reports a faulty test" in ln for ln in logs)
     assert "can never pass" in calls[0][1]                               # the reviewers saw the claim
+
+
+def test_full_check_leaves_out_tests_that_later_tasks_build(tmp_path, monkeypatch):
+    from localmotive.work import run_plan
+    _reviews(monkeypatch, {"review": {"done": True, "missing": ""}})
+    agent = _agent(tmp_path, "n = 'a' if '`a`' in sys.argv[-1] else 'b'\npathlib.Path(n + '.txt').write_text(n)\n")
+    proj = tmp_path / "p"
+    (proj / "tests").mkdir(parents=True)
+    (proj / "tests/test_x.py").write_text(
+        "import pathlib\ndef test_a():\n    assert pathlib.Path('a.txt').exists()\n"
+        "def test_b():\n    assert pathlib.Path('b.txt').exists()\n")
+    (proj / "plan.toml").write_text(
+        '[project]\ndir = "."\nattempts = 1\nextra_rounds = 0\nrecover = false\nregress = "python -m pytest -q tests"\n\n'
+        '[[task]]\nid = "a"\ncheck = "python -m pytest -q tests/test_x.py -k test_a"\nprompt = "make a"\n\n'
+        '[[task]]\nid = "b"\ncheck = "python -m pytest -q tests/test_x.py -k test_b"\nprompt = "make b"\n')
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0   # task a is not failed by test_b
+    assert any("leaves out 1 test(s)" in ln for ln in logs)
+    assert sum("leaves out" in ln for ln in logs) == 1                    # for the last task nothing is left out
