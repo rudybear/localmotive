@@ -233,6 +233,9 @@ really build what the task describes, or whether the tests pass because the prog
 hard-codes or stubs what it should compute or do (for example a report field set to a constant
 where the task asks for a real data structure, or a function that returns the expected answer).
 Leaving out something the task itself assigns to a later step is fine, and so are small omissions.
+Where the task asks to measure, run or verify something, the evidence is what the programmer added
+to `.localmotive/notes.md` (shown after the diff when there is any); you cannot see commands that
+were run, so do not call a run or a measurement missing when the notes record its result.
 Answer done=false only when a substantial part of the task is absent or faked, and say in under
 150 words exactly what is missing."""
 
@@ -719,6 +722,17 @@ class _Run:
                 "and the tests were put back: " + why[:600] + "\nTests are the contract. Make the program satisfy "
                 "them; if a test truly cannot be passed by any correct program, say exactly why in your last message.")
 
+    def notes_since(self, task: Task) -> str:
+        """What was appended to the notes since the task began (the notes only grow). Kept as a length
+        on disk, not read from git: a project may not track the file."""
+        f, mark = self.state / "notes.md", self.state / f"base-{task.id}.notes"
+        text = f.read_text(errors="replace") if f.exists() else ""
+        try:
+            start = int(mark.read_text())
+        except (OSError, ValueError):
+            return text[-3000:]              # a task begun by an older runner: the recent end
+        return text[start:] if start <= len(text) else text[-3000:]
+
     def base(self, task: Task) -> str:
         """The commit at which work on this task began; kept across restarts, so the audit sees all of
         the task's work, including what its sessions committed themselves."""
@@ -734,6 +748,11 @@ class _Run:
                                                                  + r":)[\w.-]+: done by )", ln)]
             if other:
                 f.write_text(other[0])
+        mark = self.state / f"base-{task.id}.notes"
+        if not f.exists() or not mark.exists():
+            notes = self.state / "notes.md"
+            mark.write_text(str(len(notes.read_text(errors="replace")) if notes.exists() else 0)
+                            if not f.exists() else "x")
         if not f.exists():
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root, capture_output=True, text=True).stdout.strip()
             if not head:
@@ -981,6 +1000,11 @@ class _Run:
             return "unjudged", "git diff failed: " + r.stderr[-200:]
         if not diff.strip():
             return "unjudged", "the task changed no file since it began"
+        # What a task measured or verified leaves no code: it is written to the notes, and a reviewer
+        # who cannot see them reports every such step as missing.
+        notes = self.notes_since(task)
+        if notes.strip():
+            diff += ("\n```\n\n## Added to .localmotive/notes.md during this task\n```\n" + notes[-8000:])
         if not role:
             return "unjudged", "no second reviewer is configured"
         if len(diff) > 60_000:
@@ -1394,6 +1418,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost",
              "commit", "-q", "-m", f"{task.id}: done by {run.last_winner} in {attempt} attempt(s){how}")
         (run.state / f"base-{task.id}.txt").unlink(missing_ok=True)
+        (run.state / f"base-{task.id}.notes").unlink(missing_ok=True)
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")

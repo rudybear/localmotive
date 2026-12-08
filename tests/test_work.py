@@ -432,3 +432,18 @@ def test_full_check_leaves_out_tests_that_later_tasks_build(tmp_path, monkeypatc
     assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0   # task a is not failed by test_b
     assert any("leaves out 1 test(s)" in ln for ln in logs)
     assert sum("leaves out" in ln for ln in logs) == 1                    # for the last task nothing is left out
+
+
+def test_audit_sees_what_the_task_recorded_in_the_notes(tmp_path, monkeypatch):
+    run, _ = _project(tmp_path, "true")
+    calls = _reviews(monkeypatch, {"review": {"done": True, "missing": ""}})
+    (tmp_path / ".localmotive").mkdir(exist_ok=True)
+    (tmp_path / ".gitignore").write_text(".localmotive/\n")                # a project need not track the notes
+    (tmp_path / ".localmotive/notes.md").write_text("- an older note of another task\n")
+    run.base(run.tasks[0])                                               # the task begins here
+    (tmp_path / "a.txt").write_text("changed\n")
+    with (tmp_path / ".localmotive/notes.md").open("a") as f:
+        f.write("- measured: 2.1 s wall clock, 240 MB peak\n")
+    (tmp_path / ".localmotive/other.txt").write_text("runner state, not for the reviewer\n")
+    assert run.audited(run.tasks[0]) == ""
+    assert "240 MB peak" in calls[0][1] and "runner state" not in calls[0][1] and "older note" not in calls[0][1]
