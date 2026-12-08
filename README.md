@@ -16,9 +16,10 @@ It has three parts:
 - a **task runner and script compiler** that carry a plan through a local model one small,
   checked task at a time, and turn commands the agent keeps repeating into single tools.
 
-**Status: early.** The gateway has a test suite on simulated hosts and has been run against a
-real llama.cpp server. vLLM, SGLang and MLX hosts are untested. Routing across several real
-machines is untested.
+**Status: early.** The gateway has a test suite on simulated hosts and runs daily in front of
+four machines (vLLM, two Ollama hosts, LM Studio). SGLang and MLX hosts are untested. The roles
+of that fleet each live on one machine, so choosing between machines for one role is tested on
+simulated hosts only.
 
 ## What it does today
 
@@ -148,6 +149,10 @@ outside the tests:
 - **Probes** (`probes.toml` in the project, written by you): commands that run the program on real
   inputs from `samples/`. A probe may name a picture and say in words what it must show; a
   vision-capable model in the fleet (`LOCALMOTIVE_VISION`, default `coder,alt1`) looks at it.
+  One judge alone is not believed when a second can look: at the end of a build a picture passes
+  only if two judges say so, and a probe re-run after a task fails only if two say so; when they
+  disagree, the first looks again at the full-size picture. A reviewer or judge that has not
+  answered within `LOCALMOTIVE_ASK_TIMEOUT` seconds (default 600) counts as not having answered.
   Probes run at the end of a build, and a probe that has passed once is run again after every
   accepted task: a task that breaks it is not accepted. Sessions cannot edit probes or samples;
   the runner restores them. `localmotive probes --dir D` runs them by hand.
@@ -168,13 +173,22 @@ outside the tests:
   back; the owner's probes and samples are restored before every check; a probe nobody could
   judge stops the run; a task with `only = [...]` gets every other file put back; the check's
   time limit follows the measured time of passing runs; stopping the runner ends its session,
-  and sessions left by a dead runner are ended at the next start.
+  and sessions left by a dead runner are ended at the next start; the second opinion comes from
+  the first of the other reviewers in `LOCALMOTIVE_REVIEWERS` that answers, so a machine that is
+  off does not turn every two-reviewer rule into a refusal; a session that finds a test no
+  correct program could pass writes `.localmotive/test-fault.md` and stops, and the reviewers
+  decide at once (a model had diagnosed such a test in its first session and was sent back
+  twice more, because it may not touch tests).
 - **Size follows the request.** For a change to an existing program the expectations are as long
   as the request (three lines suffice), a small change is one build stage, criteria are one or
   two sentences, a test may cover several criteria in one run of the program, and new tests are
   run against the existing build before any code is written, so a test that fails for a reason
   of its own is corrected while that is cheap. Reviewers are given the stages under review, not
   the first pages of the specification.
+- **Evaluation.** `localmotive replay DIR --tasks a,b --label NAME` builds finished tasks again,
+  each in a clone at the commit before it was accepted, and `localmotive replay --out PATH` prints
+  attempts, seconds and tokens per task and per solved task for every label: run it once per
+  model, fleet or runner version and compare.
 - **Where the time went.** `localmotive timing --dir D [--task c6-]` shows, per task, how long the
   model worked, how long tools ran inside sessions and the rest (the runner's checks, probes,
   waiting), with context sizes and output speed, and names the waste it can see.
@@ -182,12 +196,15 @@ outside the tests:
   that opens the window), `window` (its title) and `expect`. The runner starts the program,
   brings the window to the front, captures that area of the display (X11: `xwininfo`, `import`)
   and has the vision model judge the capture. With `drag = "x1,y1,x2,y2"` (fractions of the
-  window) it first drags the real mouse pointer inside the window, to check what the program
+  window, `button = 3` for the right button) it first drags the real mouse pointer inside the window, to check what the program
   shows after the user acts; `localmotive screen --drag` gives tests the same. A program's own saved picture or report says
   nothing about its window; a passing test suite did not notice a viewer whose window was never
   drawn into.
-  A project with a screen probe is built by one lane at a time: models racing on copies would
-  each open the window on the same display and judge one another's windows.
+  A project with a screen probe is built by one lane at a time by default. `screen_lanes = 3` in
+  `[project]` lets models race, each lane on a nested display and temporary directory of its own;
+  measured on a GPU path tracer, three lanes at once made timing-dependent window tests fail (two of
+  three runs of 38 tests, where a single run passes), so use it only for programs that are light to
+  render.
 
   ```toml
   [[probe]]
@@ -286,13 +303,13 @@ turns and shorter sessions matter more than shorter tool output.
 | Gateway core, profiler, telemetry | done |
 | Routing: affinity, cost model, governor, budgets, decision log | done (several real hosts untested) |
 | Fan-out endpoint | done |
-| Integration against real hosts | llama.cpp done; vLLM, SGLang, MLX untested |
+| Integration against real hosts | llama.cpp, vLLM, Ollama, LM Studio in use; SGLang, MLX untested |
 | pi extension: role models, recorder, digests, fan-out, second opinion | done |
 | Task runner with checked tasks, guard rails, handoff notes | done |
 | Script compiler | done (sequences and one-parameter templates) |
-| Classifier decider (small routing model) | not started |
-| Evaluation: tokens and wall-clock per solved task | two projects run by hand; no repeatable harness yet |
-| Learned decider trained on the decision log | not started |
+| Classifier decider (small routing model) | not started; no client in use sends `auto` (42,000 logged requests all named their role) |
+| Evaluation: tokens and wall-clock per solved task | `localmotive replay`; no published numbers yet |
+| Learned decider trained on the decision log | measured, not built: on 42,000 logged requests a model fitted to what is known when routing cut the latency error by 5% (3.06 s to 2.91 s mean on the main host), while knowing the reply length cuts it to 0.75 s. The unknown is how long the reply will be, and nothing logged predicts it |
 
 ## Limits to know about
 

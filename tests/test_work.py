@@ -37,7 +37,7 @@ def _reviews(monkeypatch, answers):
     import localmotive.work as work
     calls = []
 
-    def ask(role, system, text, schema=None, max_tokens=0, fallback=True):
+    def ask(role, system, text, schema=None, max_tokens=0, fallback=True, timeout_s=None):
         calls.append((role, text if isinstance(text, str) else "picture"))
         a = answers.get(role)
         return a if isinstance(a, str) else json.dumps(a) if a is not None else ""
@@ -242,3 +242,174 @@ def test_private_display_name_does_not_outlive_the_display(monkeypatch):
     monkeypatch.setenv("LOCALMOTIVE_REAL_DISPLAY", ":1")
     _close_display(Gone())
     assert os.environ["DISPLAY"] == ":1" and "LOCALMOTIVE_REAL_DISPLAY" not in os.environ
+
+
+def _judges(monkeypatch, table):
+    """Vision roles answer from a table of role -> list of (matches, sees), one entry per look."""
+    import localmotive.work as work
+    looks = []
+
+    def look(role, image, expect, side=768):
+        looks.append((role, side))
+        left = table.get(role) or []
+        return left.pop(0) if left else None
+    monkeypatch.setattr(work, "_look", look)
+    monkeypatch.setenv("LOCALMOTIVE_VISION", "a,b")
+    return looks
+
+
+def test_a_picture_is_not_failed_or_finally_passed_by_one_judge(tmp_path, monkeypatch):
+    from localmotive.work import _judge_image
+    img = tmp_path / "x.png"
+    # A probe re-run after a task: one "matches" is enough, the second judge is not asked.
+    looks = _judges(monkeypatch, {"a": [(True, "helmet")], "b": [(False, "blank")]})
+    assert _judge_image(img, "e")[0] is True and looks == [("a", 768)]
+    # "Does not match" stands only when the second judge agrees.
+    _judges(monkeypatch, {"a": [(False, "blank")], "b": [(False, "blank")]})
+    assert _judge_image(img, "e")[0] is False
+    # They disagree: the first looks again at the full-size picture, and that settles it.
+    looks = _judges(monkeypatch, {"a": [(False, "blank"), (True, "helmet, small")], "b": [(True, "helmet")]})
+    good, why = _judge_image(img, "e")
+    assert good is True and looks[-1] == ("a", 1536)
+    # The final probes: a pass needs both.
+    _judges(monkeypatch, {"a": [(True, "helmet"), (False, "back of a helmet")], "b": [(False, "back")]})
+    good, why = _judge_image(img, "e", strict=True)
+    assert good is False and "disagreed" in why
+    _judges(monkeypatch, {"a": [(True, "helmet")], "b": [(True, "helmet")]})
+    assert _judge_image(img, "e", strict=True)[0] is True
+    # Only one model can look: its answer is used and marked; none: unjudged.
+    _judges(monkeypatch, {"a": [], "b": [(True, "helmet")]})
+    good, why = _judge_image(img, "e", strict=True)
+    assert good is True and "one judge" in why
+    _judges(monkeypatch, {})
+    assert _judge_image(img, "e")[0] is None
+
+
+def test_a_reviewer_is_not_waited_for_longer_than_the_limit(monkeypatch):
+    import socket
+    import threading
+    import time
+    import localmotive.work as work
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    held = []
+    threading.Thread(target=lambda: [held.append(srv.accept()) for _ in range(4)], daemon=True).start()
+    monkeypatch.setenv("LOCALMOTIVE_URL", f"http://127.0.0.1:{srv.getsockname()[1]}")
+    monkeypatch.setenv("LOCALMOTIVE_ASK_TIMEOUT", "1")
+    t0 = time.monotonic()
+    assert work.ask_model("review", "s", "t", fallback=False) == ""      # a host that accepts and never answers
+    assert time.monotonic() - t0 < 5
+    srv.close()
+
+
+def test_screen_project_races_only_with_a_display_per_lane(tmp_path, monkeypatch):
+    run, logs = _project(tmp_path, "true")
+    monkeypatch.setenv("LOCALMOTIVE_RACERS", "m1,m2,m3,m4")
+    task = run.tasks[0]
+    assert run.racers(task) == ["m1", "m2", "m3", "m4"]                   # nothing on the screen: all lanes
+    (tmp_path / "probes.toml").write_text('[[probe]]\nid = "w"\nstart = "x"\nwindow = "x"\nexpect = "x"\n')
+    assert run.racers(task) == [] and "not racing" in logs[-1]           # one screen, no private displays
+    run.display = object()                                               # private displays are in use
+    assert run.racers(task) == []                                        # still one lane unless asked for
+    monkeypatch.setenv("LOCALMOTIVE_SCREEN_LANES", "3")
+    assert run.racers(task) == ["m1", "m2"]                              # three lanes in all
+
+
+def test_racing_lanes_get_their_own_display_and_the_winner_is_checked_in_the_project(tmp_path, monkeypatch):
+    import localmotive.screen as screen
+    import localmotive.work as work
+    _reviews(monkeypatch, {"review": {"done": True, "missing": ""}})
+    started, ended = [], []
+
+    class Disp:
+        def __init__(self, n):
+            self.n = n
+
+        def terminate(self):
+            ended.append(self.n)
+
+        def poll(self):
+            return None
+
+    def private_display(size="", show=False, host=None):
+        started.append(host)
+        return Disp(len(started)), f":9{len(started)}"
+    monkeypatch.setattr(screen, "private_display", private_display)
+    monkeypatch.setenv("LOCALMOTIVE_REAL_DISPLAY", ":1")
+    monkeypatch.setenv("DISPLAY", ":20")
+    # The agent writes the display it was given; only a lane (not :20) writes the file the check wants.
+    agent = _agent(tmp_path, "d = os.environ.get('DISPLAY', '')\npathlib.Path('seen.txt').write_text(d)\n"
+                             "import time\n"
+                             "if d == ':20':\n    time.sleep(30)\nelse:\n    pathlib.Path('won.txt').write_text(d)\n")
+    proj = tmp_path / "p"
+    proj.mkdir()
+    (proj / "probes.toml").write_text('[[probe]]\nid = "w"\nstart = "x"\nwindow = "x"\nexpect = "x"\n')
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 1\nextra_rounds = 0\nrecover = false\n'
+                                    'racers = ["m1"]\n\n[[task]]\nid = "t"\n'
+                                    'check = "test -f won.txt && test \\"$DISPLAY\\" = \\"$(cat seen.txt)\\""\nprompt = "p"\n')
+    run = work._Run(proj / "plan.toml", agent, lambda _l: None)
+    work._git(proj, "init", "-q")
+    run.display = Disp(0)
+    ok, out = run.race(run.tasks[0], "p", ["m1"])
+    assert started == [":1"] and ended == [1]                            # the lane's display: on the real screen, closed after
+    assert (proj / "won.txt").read_text() == ":91"                       # the lane worked and was checked on its own display
+
+
+def test_a_second_reviewer_that_is_off_is_replaced_by_the_next(tmp_path, monkeypatch):
+    run, logs = _project(tmp_path, "true")
+    calls = _reviews(monkeypatch, {"review": {"done": False, "missing": "the parser"},
+                                   "alt1": {"done": False, "missing": "no parser"}})       # alt3 is off
+    monkeypatch.setenv("LOCALMOTIVE_REVIEWERS", "review,alt3,alt1")
+    (tmp_path / "a.txt").write_text("changed\n")
+    assert "Second reviewer: no parser" in run.audited(run.tasks[0])
+    assert [c[0] for c in calls] == ["review", "alt3", "alt1"]
+
+
+def test_replay_builds_a_finished_task_again_from_the_commit_before_it(tmp_path, monkeypatch):
+    import subprocess
+    from localmotive.replay import replay, report
+    from localmotive.work import run_plan
+    _reviews(monkeypatch, {"review": {"done": True, "missing": ""}})
+    agent = _agent(tmp_path, "pathlib.Path('one.txt').write_text('1')\n")
+    proj = tmp_path / "p"
+    proj.mkdir()
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 1\nextra_rounds = 0\nrecover = false\n\n'
+                                    '[[task]]\nid = "t"\ncheck = "test -f one.txt"\nprompt = "make one"\n')
+    for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=lambda _l: None) == 0
+    rows = replay(proj, ["t", "nosuch"], tmp_path / "ev", "first", pi_bin=agent, log=lambda _l: None)
+    assert [(r["task"], r["ok"], r["attempts"]) for r in rows] == [("t", True, 1)]
+    clone = tmp_path / "ev/first/t"
+    assert (clone / "one.txt").exists()                                   # built again in the clone
+    log = subprocess.run(["git", "log", "--format=%s"], cwd=clone, capture_output=True, text=True).stdout
+    assert log.count("t: done by") == 1                                   # from before it, not on top of it
+    text = report(tmp_path / "ev")
+    assert "first" in text and "1/1" in text and "per solved task" in text
+
+
+def test_a_reported_test_fault_goes_to_the_reviewers_at_once(tmp_path, monkeypatch):
+    from localmotive.work import run_plan, _RULES
+    import re
+    assert "test-fault.md" in _RULES
+    calls = _reviews(monkeypatch, {"review": {"fault": "tests", "reason": "compares two different paths"},
+                                   "alt3": {"fault": "tests", "reason": "paths differ by design"}})
+    # The session cannot pass the check; it reports the test. The repair session (it may edit tests) fixes it.
+    agent = _agent(tmp_path, "p = sys.argv[-1]\n"
+                             "if 'reviewer believes the acceptance tests are at fault' in p:\n"
+                             "    pathlib.Path('t.sh').write_text('true\\n')\n"
+                             "else:\n"
+                             "    pathlib.Path('.localmotive/test-fault.md').write_text('t.sh line 1 can never pass')\n"
+                             "    pathlib.Path('work.txt').write_text('real work')\n"
+                             "pathlib.Path('.localmotive/n').open('a').write('x')\n")
+    proj = tmp_path / "p"
+    (proj / ".localmotive").mkdir(parents=True)
+    (proj / "t.sh").write_text("false\n")
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 3\naudit = false\n\n'
+                                    '[[task]]\nid = "t"\ncheck = "sh t.sh"\nprompt = "p"\n')
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0
+    assert (proj / ".localmotive/n").read_text() == "xx"                  # one session, then the repair: not 3 + extra rounds
+    assert any("reports a faulty test" in ln for ln in logs)
+    assert "can never pass" in calls[0][1]                               # the reviewers saw the claim

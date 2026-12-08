@@ -157,14 +157,30 @@ def _display(a) -> int:
     import os
     import subprocess
     from .screen import private_display
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not cmd:
+        print("give the command to run, after --", file=sys.stderr)
+        return 2
     got = private_display(show=a.show)
     if not got:
         print("no private display (needs DISPLAY and Xephyr)", file=sys.stderr)
         return 2
     try:
-        return subprocess.run(a.command, env={**os.environ, "DISPLAY": got[1]}).returncode
+        return subprocess.run(cmd, env={**os.environ, "DISPLAY": got[1]}).returncode
     finally:
         got[0].terminate()
+
+
+def _replay(a) -> int:
+    from .replay import replay, report
+    out = Path(a.out).resolve()
+    if a.tasks:
+        if not a.dir or not a.label:
+            print("give the project directory and --label", file=sys.stderr)
+            return 2
+        replay(Path(a.dir).resolve(), [t for t in a.tasks.split(",") if t], out, a.label, a.plan)
+    print(report(out))
+    return 0
 
 
 def _timing(a) -> int:
@@ -176,7 +192,7 @@ def _timing(a) -> int:
 def _probes(a) -> int:
     from pathlib import Path
     from .work import run_probes
-    results = run_probes(Path(a.dir).resolve())
+    results = run_probes(Path(a.dir).resolve(), strict=True)
     for r in results:
         print(f"{r['id']}: " + ("ok" if r["ok"] else "not judged: " + r["why"] if r["ok"] is None else "FAILED\n" + r["why"]))
     if not results:
@@ -273,6 +289,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dir", required=True)
     s.add_argument("--task", help="only tasks whose id starts with this, e.g. c6-")
     s.set_defaults(fn=_timing)
+
+    s = sub.add_parser("replay", help="evaluation: build finished tasks again from the commit before each, under a label, and compare labels")
+    s.add_argument("dir", nargs="?", help="the finished project (a git repository the runner built)")
+    s.add_argument("--tasks", help="comma-separated task ids to build again; without it only the report is printed")
+    s.add_argument("--label", help="name of this configuration, e.g. the coder model")
+    s.add_argument("--out", default="replay", help="where the clones and results go (default ./replay)")
+    s.add_argument("--plan", default="plan.toml")
+    s.set_defaults(fn=_replay)
 
     s = sub.add_parser("screen", help="capture what the display really shows in a window (brought to the front first)")
     s.add_argument("--id", help="X11 window id (decimal or 0x...)")

@@ -16,9 +16,10 @@ from pathlib import Path
 _LINE = re.compile(r'^\s*(0x[0-9a-f]+) "(.*)": \((.*)\)\s+(\d+)x(\d+)[+-]\d+[+-]\d+\s+\+(-?\d+)\+(-?\d+)')
 
 
-def find_window(title: str) -> tuple[int, int, int, int, int] | None:
+def find_window(title: str, display: str | None = None) -> tuple[int, int, int, int, int] | None:
     """(id, width, height, x, y) of the largest window with this title, window-manager frames excluded."""
-    tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True).stdout
+    tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True,
+                          env={**os.environ, "DISPLAY": display} if display else None).stdout
     best = None
     for line in tree.splitlines():
         m = _LINE.match(line)
@@ -157,7 +158,7 @@ def capture_shown(out: Path, wid: int | None = None, title: str | None = None) -
 
 
 def capture_window(start: str, title: str, out: Path, cwd: Path, settle_s: float = 6.0,
-                   drag_spec: str | None = None) -> str:
+                   drag_spec: str | None = None, button: int = 1) -> str:
     """Start `start`, wait, (drag the mouse in its window,) capture the screen area of the window titled
     `title` into `out`, stop the program. Returns "" on success, else why it could not be done."""
     if not os.environ.get("DISPLAY"):
@@ -181,7 +182,7 @@ def capture_window(start: str, title: str, out: Path, cwd: Path, settle_s: float
             return f"the program ended by itself (exit {proc.returncode}) while its window was being looked at"
         wid, w, h, x, y = find_window(title) or win
         if drag_spec:
-            why = drag(wid, drag_spec)
+            why = drag(wid, drag_spec, button)
             if why:
                 return why
             time.sleep(1.5)
@@ -219,12 +220,13 @@ def _x11():
     return x
 
 
-def private_display(size: str = "1600x1100", show: bool = False):
+def private_display(size: str = "1600x1100", show: bool = False, host: str | None = None):
     """A display of its own for tests and checks: a nested X server (Xephyr) that the programs under
     test draw into and get their mouse and keyboard from. Nothing in it can take the focus or the
     pointer of the desktop it runs on, and nothing on the desktop can cover its windows. Returns
-    (process, display name), or None when there is no host display or no Xephyr."""
-    host = os.environ.get("DISPLAY")
+    (process, display name), or None when there is no host display or no Xephyr. `host`: the display
+    the nested server's own window goes to (default: $DISPLAY)."""
+    host = host or os.environ.get("DISPLAY")
     if not host or not shutil.which("Xephyr"):
         return None
     num = next(n for n in range(20, 200) if not Path(f"/tmp/.X11-unix/X{n}").exists()
@@ -232,7 +234,7 @@ def private_display(size: str = "1600x1100", show: bool = False):
     title = f"localmotive-display-{num}"
     proc = subprocess.Popen(["Xephyr", f":{num}", "-screen", size, "-ac", "-noreset", "-nolisten", "tcp",
                              "-title", title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
+                            start_new_session=True, env={**os.environ, "DISPLAY": host})
     end = time.monotonic() + 15
     while time.monotonic() < end and not Path(f"/tmp/.X11-unix/X{num}").exists():
         if proc.poll() is not None:
@@ -243,9 +245,9 @@ def private_display(size: str = "1600x1100", show: bool = False):
         return None
     if not show:                       # keep it out of the owner's way: the nested server draws regardless
         time.sleep(0.8)
-        found, x = find_window(title), _x11()
+        found, x = find_window(title, host), _x11()
         if found and x:
-            d = x.XOpenDisplay(None)
+            d = x.XOpenDisplay(host.encode())
             if d:
                 x.XIconifyWindow(d, found[0], x.XDefaultScreen(d))
                 x.XFlush(d)

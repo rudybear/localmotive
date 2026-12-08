@@ -56,6 +56,10 @@ _RULES = """Rules for this task:
 - Work in small steps: write a little, run it, fix it, then go on. When something fails, read the
   error and the code it points to before changing anything, and change one thing at a time.
 - Do not change, delete or skip existing tests to make them pass. Fix the code.
+- If a test is itself wrong, so that no correct program could pass it (it compares something that
+  must differ, expects a miscalculated value, contradicts the task), do not work around it and do not
+  spend the session on it: write `.localmotive/test-fault.md` naming the test, the line and the exact
+  reason, leave your correct work in the files, and stop. Reviewers decide at once whether the test is repaired.
 - What the program prints and reports must be what it really does. Never output a value the
   code does not compute or describe a structure the code does not use; a test that passes on such
   a value is a failure, and a reviewer compares your changes with the task after the check passes.
@@ -101,13 +105,21 @@ def _ext_path() -> str:
     raise FileNotFoundError("pi extension not found; set LOCALMOTIVE_PI_EXT to pi/index.ts")
 
 
-def _env() -> dict:
-    """Sessions and checks can call `localmotive` (for example `localmotive verify plan`)."""
-    return {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
+def _env(display: str | None = None) -> dict:
+    """Sessions and checks can call `localmotive` (for example `localmotive verify plan`). `display`:
+    the X display this command draws on, when it is not the runner's own (a racing lane)."""
+    env = {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
+    if display:
+        env["DISPLAY"] = display
+        tmp = Path("/tmp") / f"localmotive-lane{display.strip(':')}"      # and temporary files of its own
+        tmp.mkdir(exist_ok=True)
+        env["TMPDIR"] = str(tmp)
+    return env
 
 
-def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = None) -> tuple[bool, str]:
-    code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem, env=_env())
+def _run_check(cmd: str, cwd: Path, timeout_s: float = 900, mem: str | None = None,
+               display: str | None = None) -> tuple[bool, str]:
+    code, out, err = _run(["bash", "-c", cmd], cwd, timeout_s, mem, env=_env(display))
     if code is None:
         return False, (out + err)[-5000:] + f"\n[check killed: still running after {timeout_s:.0f}s; look for an endless loop]"
     text = (out + err)[-6000:]
@@ -285,34 +297,69 @@ def load_probes(root: Path) -> list[dict]:
     return tomllib.loads(f.read_text()).get("probe", []) if f.exists() else []
 
 
-def _judge_image(image: Path, expect: str) -> tuple[bool | None, str]:
-    """A vision model compares the picture with the owner's description. None: nobody could look."""
-    import base64
+def _vision_roles() -> list[str]:
+    return [r.strip() for r in os.environ.get("LOCALMOTIVE_VISION", "coder,alt1").split(",") if r.strip()]
+
+
+def _png(image: Path, side: int) -> bytes:
     data = image.read_bytes()
     try:                                              # a smaller picture is read faster and as well
         from PIL import Image
         import io
         im = Image.open(io.BytesIO(data)).convert("RGB")
-        im.thumbnail((768, 768))
+        im.thumbnail((side, side))
         buf = io.BytesIO()
         im.save(buf, "PNG")
         data = buf.getvalue()
     except Exception:
         pass
+    return data
+
+
+def _look(role: str, image: Path, expect: str, side: int = 768) -> tuple[bool, str] | None:
+    """One vision model's judgement of the picture, or None when it gave no usable answer."""
+    import base64
     content = [{"type": "text", "text": "The owner's description of what this picture must show:\n" + expect},
-               {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}]
+               {"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                   + base64.b64encode(_png(image, side)).decode()}}]
     schema = {"type": "object", "required": ["sees", "matches"],
               "properties": {"sees": {"type": "string"}, "matches": {"type": "boolean"}}}
-    for role in [r.strip() for r in os.environ.get("LOCALMOTIVE_VISION", "coder,alt1").split(",") if r.strip()]:
-        try:
-            v = json.loads(ask_model(role, _JUDGE, content, schema, 800, fallback=False))
-            return v["matches"] is True, str(v.get("sees", ""))[:500]
-        except (ValueError, KeyError, TypeError):
-            continue
-    return None, "no vision model answered"
+    try:
+        v = json.loads(ask_model(role, _JUDGE, content, schema, 800, fallback=False,
+                                 timeout_s=min(_ask_timeout(), 300)))
+        return v["matches"] is True, str(v.get("sees", ""))[:500]
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
-def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600) -> list[dict]:
+def _judge_image(image: Path, expect: str, strict: bool = False) -> tuple[bool | None, str]:
+    """Vision models compare the picture with the owner's description. None: nobody could look.
+
+    One judge alone has been wrong in both directions, so neither answer is taken from one model when
+    a second can look. Ordinary use (a probe that passed before, re-run after a task): the first
+    judge's "matches" stands; its "does not match" stands only when a second judge agrees. `strict`
+    (the final probes, where a pass is recorded): "matches" also needs the second judge. When two
+    judges disagree, the first looks again at the picture in full size and that settles it."""
+    roles = _vision_roles()
+    first = next(((r, v) for r in roles for v in [_look(r, image, expect)] if v is not None), None)
+    if first is None:
+        return None, "no vision model answered"
+    role, (good, sees) = first
+    if good and not strict:
+        return True, sees
+    second = next((v for r in roles if r != role for v in [_look(r, image, expect)] if v is not None), None)
+    if second is None:                                # nobody else can look: one opinion is all there is
+        return good, sees + " (one judge; no second vision model answered)"
+    if second[0] == good:
+        return good, sees
+    again = _look(role, image, expect, side=1536)
+    settled = again[0] if again is not None else False
+    return settled, (f"two judges disagreed. One sees: {sees} The other sees: {second[1]} "
+                     f"A second look at the full-size picture says it {'matches' if settled else 'does not match'}"
+                     + (f": {again[1]}" if again is not None else "."))
+
+
+def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600, strict: bool = False) -> list[dict]:
     """Run the owner's probes. Each result: id, ok (None when it could not be judged), why."""
     out_dir = root / ".localmotive" / "out" / "probes"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -333,12 +380,12 @@ def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600)
                     results.append({"id": p["id"], "ok": False, "why": "the command failed:\n" + text[-800:]})
                     continue
             why = capture_window(fill(p["start"]), p["window"], shot, root, float(p.get("settle_s", 6)),
-                                 p.get("drag"))
+                                 p.get("drag"), int(p.get("button", 1)))
             if why:
                 results.append({"id": p["id"], "ok": None if why.startswith("no display") else False, "why": why})
                 continue
             good, sees = _judge_image(shot, "This is a capture of the screen area of the program's window. "
-                                      + p["expect"])
+                                      + p["expect"], strict)
             results.append({"id": p["id"], "ok": good, "why": "" if good else (
                 f"the program's window on the screen must show: {p['expect'].strip()}\nA reviewer who looked "
                 f"at a capture of the screen sees: {sees}\n(The capture is of the display itself, not of "
@@ -353,7 +400,7 @@ def run_probes(root: Path, only: set[str] | None = None, timeout_s: float = 600)
             if not img.exists():
                 res.update(ok=False, why=f"the command did not write {p['image']}")
             else:
-                good, sees = _judge_image(img, p["expect"])
+                good, sees = _judge_image(img, p["expect"], strict)
                 res.update(ok=good, why=("" if good else f"the picture must show: {p['expect'].strip()}\n"
                                          f"A reviewer who looked at it sees: {sees}"))
         results.append(res)
@@ -375,9 +422,19 @@ def _keep_failed(out_dir: Path, results: list[dict]) -> None:
             (keep / f"{r['id']}-{stamp}.txt").write_text(r["why"])
 
 
+def _ask_timeout() -> float:
+    """How long one question to a reviewer or judge may take. A reviewer that has not answered by then
+    counts as not having answered: the run goes on with the others instead of waiting half an hour."""
+    try:
+        return float(os.environ.get("LOCALMOTIVE_ASK_TIMEOUT", "600"))
+    except ValueError:
+        return 600.0
+
+
 def ask_model(role: str, system: str, text: str | list, schema: dict | None = None, max_tokens: int = 3000,
-              fallback: bool = True) -> str:
+              fallback: bool = True, timeout_s: float | None = None) -> str:
     """One question to a role through the gateway. Returns the reply text ('' if nobody can answer)."""
+    wait = timeout_s or _ask_timeout()
     url = os.environ.get("LOCALMOTIVE_URL", "http://127.0.0.1:8200").rstrip("/")
     body: dict = {"model": role, "max_tokens": max_tokens,
                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
@@ -392,7 +449,7 @@ def ask_model(role: str, system: str, text: str | list, schema: dict | None = No
             body["max_tokens"] = room
             try:
                 req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), headers)
-                with urllib.request.urlopen(req, timeout=1800) as r:
+                with urllib.request.urlopen(req, timeout=wait) as r:
                     choice = json.load(r)["choices"][0]
             except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
                 break
@@ -431,8 +488,13 @@ def _critique(root: Path, task: Task, log) -> str:
     ask = c.get("ask", "Review these files and list concrete problems, most serious first.")
     roles = c.get("roles") or [x.strip() for x in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",")
                                if x.strip()]
+    # Two reviewers read; roles listed after the second stand in for one that does not answer.
+    roles, spare = roles[:2], roles[2:]
     with concurrent.futures.ThreadPoolExecutor(len(roles)) as pool:
         replies = list(pool.map(lambda r: ask_model(r, ask, text, fallback=False).strip(), roles))
+    for n, r in enumerate(replies):
+        while not r and spare:
+            r = replies[n] = ask_model(spare.pop(0), ask, text, fallback=False).strip()
     notes = [f"--- reviewer {n} ---\n{r[:int(9000 / len(roles))]}" for n, r in enumerate(replies, 1) if r]
     log(f"[{task.id}] {len(notes)} of {len(roles)} reviewers answered")
     return "\n\n".join(notes)
@@ -514,14 +576,16 @@ class _Run:
             known = set(g.read_text().split()) if g.exists() else set()
             g.write_text("\n".join(sorted(known | set(self._test_files(cmd, cwd)))) + "\n")
 
-    def check(self, task: Task, cwd: Path | None = None, cmd: str | None = None) -> tuple[bool, str]:
+    def check(self, task: Task, cwd: Path | None = None, cmd: str | None = None,
+              display: str | None = None) -> tuple[bool, str]:
         """Run the check. A failing test gets a second look only when its file has passed in an earlier
         check (it guards old behaviour, it is not what this task is building): then the check is run
         twice more and must pass both times. One pass out of two is not a pass."""
         cwd, cmd = cwd or self.root, cmd or task.check
-        self.ensure_display()
+        if not display:
+            self.ensure_display()
         began = time.monotonic()
-        ok, out = _run_check(cmd, cwd, self.limit(), self.mem)
+        ok, out = _run_check(cmd, cwd, self.limit(), self.mem, display)
         if ok:
             self._passed_once(cmd, cwd, time.monotonic() - began)
             return ok, out
@@ -533,7 +597,7 @@ class _Run:
         if not names or not all(n.split("::")[0] in known for n in names):
             return ok, out
         for _ in range(2):
-            ok2, out2 = _run_check(cmd, cwd, self.limit(), self.mem)
+            ok2, out2 = _run_check(cmd, cwd, self.limit(), self.mem, display)
             if not ok2:
                 return False, out2
         self.log(f"[{task.id}] unreliable test: failed once, then passed twice on the same files: {', '.join(names)}")
@@ -607,9 +671,9 @@ class _Run:
             votes = []
             for role in roles:
                 try:
-                    votes.append(json.loads(ask_model(
+                    votes.append(json.loads(self._ask(
                         role, _TEST_EDIT, f"## Task\n{task.prompt[:6000]}\n\n## Changes to the tests\n```diff\n{diff}\n```",
-                        schema=schema, max_tokens=1200, fallback=False)))
+                        schema, 1200)))
                 except ValueError:
                     votes.append({"justified": False, "reason": "this reviewer did not answer"})
             cache[key] = (len(votes) >= 2 and all(v.get("justified") is True for v in votes),
@@ -647,7 +711,7 @@ class _Run:
         return f.read_text().strip() or "HEAD"
 
     def session(self, task: Task, prompt: str, cwd: Path | None = None, model: str | None = None,
-                cancel: threading.Event | None = None) -> str:
+                cancel: threading.Event | None = None, display: str | None = None) -> str:
         """Run one agent session. Returns the error when the model never answered, else ""."""
         cwd = cwd or self.root
         own = task.context is not None
@@ -677,11 +741,12 @@ class _Run:
         if self.proj.get("map", False):
             (cwd / ".localmotive" / "MAP.md").write_text(build_map(cwd) + "\n")
             attach.append("@.localmotive/MAP.md")
-        self.ensure_display()
+        if not display:
+            self.ensure_display()
         began = time.monotonic()
         code, pout, perr = _run([self.pi, "-e", _ext_path(), "--model", model or self.model, "--no-session", "-nc",
                                  "-p", *attach, prompt], cwd, task.timeout_s, self.mem,
-                                env={**_env(), "LOCALMOTIVE_CHECK": task.check,
+                                env={**_env(display), "LOCALMOTIVE_CHECK": task.check,
                                      "LOCALMOTIVE_CHECK_TIMEOUT": str(int(self.limit()))}, cancel=cancel)
         (cwd / ".localmotive").mkdir(exist_ok=True)
         (cwd / ".localmotive" / f"last-{task.id}.txt").write_text(pout[-8000:] + "\n--- stderr ---\n" + perr[-4000:])
@@ -697,33 +762,60 @@ class _Run:
     def racers(self, task: Task) -> list[str]:
         if task.free_tests:
             return []
-        # A project that is checked on the display has one screen: lanes that each open the program's
-        # window at the same time look at one another's windows, so every check fails. One lane then.
-        if any(p.get("window") for p in load_probes(self.root)):
-            if not getattr(self, "_screen_note", False):
-                self._screen_note = True
-                self.log("not racing: this project is checked on the screen (a screen probe), which lanes cannot share")
-            return []
         names = self.proj.get("racers")
         if names is None:
             names = [x for x in os.environ.get("LOCALMOTIVE_RACERS", "").split(",") if x.strip()]
-        return [n.strip() for n in names] if shutil.which("rsync") else []
+        names = [n.strip() for n in names] if shutil.which("rsync") else []
+        # A project that is checked on the display: lanes that open the program's window on one screen
+        # look at one another's windows, so each lane gets a display of its own. That alone was measured
+        # not to be enough for a program that renders on the GPU: with three lanes at once, two of three
+        # runs of 38 window tests failed on timing (one alone passes), so such a project has one lane
+        # unless `screen_lanes` in [project] (or $LOCALMOTIVE_SCREEN_LANES) allows more.
+        if names and self.on_screen():
+            lanes = int(self.proj.get("screen_lanes", os.environ.get("LOCALMOTIVE_SCREEN_LANES", "1")))
+            if self.display is None or lanes < 2:
+                if not getattr(self, "_screen_note", False):
+                    self._screen_note = True
+                    self.log("not racing: this project is checked on the screen" + (
+                        ", and lanes have no displays of their own" if self.display is None
+                        else " (set screen_lanes to race on separate displays)"))
+                return []
+            names = names[:lanes - 1]
+        return names
+
+    def on_screen(self) -> bool:
+        return any(p.get("window") for p in load_probes(self.root))
 
     def race(self, task: Task, prompt: str, others: list[str]) -> tuple[bool, str]:
         """Main model works in the project; each other model works on a copy. Returns the project's check."""
         skip = [f"--exclude={x}" for x in (".git", ".localmotive/race", *self.proj.get(
             "race_exclude", ["build", ".venv", "target", "__pycache__"]))]
         lanes = [(self.model, self.root)]
+        shown: dict[Path, tuple] = {}       # lane -> (display process, display name)
         for n, model in enumerate(others, 1):
             lane = self.state / "race" / str(n)
             lane.mkdir(parents=True, exist_ok=True)
             subprocess.run(["rsync", "-a", "--no-times", "--checksum", "--delete", *skip, f"{self.root}/", f"{lane}/"], check=False)
+            if self.on_screen():
+                from .screen import private_display
+                got = private_display(host=os.environ.get("LOCALMOTIVE_REAL_DISPLAY"))
+                if not got:
+                    self.log(f"[{task.id}] no display for a lane of {model}; it does not take part")
+                    continue
+                shown[lane] = got
             lanes.append((model, lane))
+        try:
+            return self._race(task, lanes, prompt, skip, {d: v[1] for d, v in shown.items()})
+        finally:
+            for proc, _ in shown.values():
+                proc.terminate()
+
+    def _race(self, task: Task, lanes: list, prompt: str, skip: list[str], shown: dict) -> tuple[bool, str]:
         stop = threading.Event()
 
         def lap(model: str, cwd: Path) -> tuple[bool, str]:
-            self.session(task, prompt, cwd, model, stop)
-            return (False, "") if stop.is_set() else self.checked(task, cwd)
+            self.session(task, prompt, cwd, model, stop, shown.get(cwd))
+            return (False, "") if stop.is_set() else self.checked(task, cwd, shown.get(cwd))
 
         main_out, winner = "", None
         t0 = time.monotonic()
@@ -766,13 +858,14 @@ class _Run:
                 shutil.copyfile(cwd / ".localmotive" / "notes.md", self.state / "notes.md")
         self.log(f"[{task.id}] first to pass: {model}")
         self.last_winner = model
-        return self.check(task)
+        self.confine(task)                  # the winner's files are in the project now
+        return self.checked(task)
 
-    def checked(self, task: Task, cwd: Path | None = None) -> tuple[bool, str]:
+    def checked(self, task: Task, cwd: Path | None = None, display: str | None = None) -> tuple[bool, str]:
         """The check, plus: when it already passed before the task began, a tree with no change is not a pass."""
         if cwd is None:
             self.protect()
-        ok, out = self.check(task, cwd)
+        ok, out = self.check(task, cwd, display=display)
         if ok and self.base_print and _fingerprint(cwd or self.root) == self.base_print and not (
                 cwd is None and self._changed_since(self.base(task), [".", ":!.localmotive", ":!*.lock", ":!*.png"])):
             return False, _NO_CHANGE
@@ -814,7 +907,7 @@ class _Run:
         if real:                       # the last look is at the screen the owner looks at
             os.environ["DISPLAY"] = real
         try:
-            results = run_probes(self.root)
+            results = run_probes(self.root, strict=True)
         finally:
             if real and mine:
                 os.environ["DISPLAY"] = mine
@@ -824,9 +917,26 @@ class _Run:
         (self.state / "probes.json").write_text(json.dumps(state))
         return results
 
-    def second_reviewer(self) -> str:
+    def second_reviewers(self) -> list[str]:
         roles = [r.strip() for r in os.environ.get("LOCALMOTIVE_REVIEWERS", "review").split(",") if r.strip()]
-        return next((r for r in roles if r not in ("review", "coder")), "")
+        return [r for r in roles if r not in ("review", "coder")]
+
+    def second_reviewer(self) -> str:
+        return next(iter(self.second_reviewers()), "")
+
+    def ask_second(self, system: str, text: str, schema: dict, max_tokens: int) -> str:
+        """The second opinion: the first of the other reviewers that answers (a machine that is off or
+        busy must not turn every two-reviewer rule into a refusal). '' when none does."""
+        for role in self.second_reviewers():
+            reply = ask_model(role, system, text, schema=schema, max_tokens=max_tokens, fallback=False)
+            if reply.strip():
+                return reply
+        return ""
+
+    def _ask(self, role: str, system: str, text: str, schema: dict, max_tokens: int) -> str:
+        if role == self.second_reviewer():
+            return self.ask_second(system, text, schema, max_tokens)
+        return ask_model(role, system, text, schema=schema, max_tokens=max_tokens, fallback=False)
 
     def audit(self, task: Task, role: str = "review") -> tuple[str, str]:
         """After the check passes: does the change build what the task asks, or only satisfy the tests?
@@ -849,10 +959,9 @@ class _Run:
         self._audits = cache
         if key in cache:
             return cache[key]
-        reply = ask_model(role, _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
-                          schema={"type": "object", "required": ["done", "missing"],
-                                  "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}},
-                          max_tokens=1500, fallback=False)
+        reply = self._ask(role, _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
+                          {"type": "object", "required": ["done", "missing"],
+                           "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}}, 1500)
         try:
             verdict = json.loads(reply)
             done = verdict["done"]
@@ -884,6 +993,9 @@ class _Run:
     def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
         """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
         ok, out, attempt = False, "", 0
+        self.claim = ""
+        fault = self.state / "test-fault.md"
+        fault.unlink(missing_ok=True)
         self.base(task)
         # Unfinished work from an interrupted run: tell the first attempt how its check fails.
         dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":!.localmotive"], cwd=self.root,
@@ -891,8 +1003,8 @@ class _Run:
         l_ok, l_out = self.check(task) if dirty else (True, "")
         leftover = "" if l_ok else l_out
         review = _critique(self.root, task, self.log) if task.critique else ""
-        rules = _RULES if not task.free_tests else _RULES.replace(
-            "- Do not change, delete or skip existing tests to make them pass. Fix the code.\n", "")
+        rules = _RULES if not task.free_tests else re.sub(
+            r"- Do not change, delete or skip existing tests.*?(?=\n- What the program prints)", "", _RULES, flags=re.S).replace("\n\n-", "\n-")
         # A check that passes before any work measures nothing about this task (groundwork steps, loose
         # checks): then an unchanged tree is not accepted, except on the last attempt.
         prepass = not task.free_tests and not dirty and self.check(task)[0]
@@ -947,11 +1059,11 @@ class _Run:
                     raise SystemExit(f"stopped: {self.model} did not answer ({dead}). Fix the endpoint and rerun.")
                 self.confine(task)
                 ok, out = self.checked(task)
-                edits = self.guard_tests(task)
-                if edits:
-                    ok, out = self.checked(task)
-                    if not ok:
-                        out = edits + "\n\nEnd of the check output with the tests as they were:\n" + out[-3000:]
+            edits = self.guard_tests(task)
+            if edits:
+                ok, out = self.checked(task)
+                if not ok:
+                    out = edits + "\n\nEnd of the check output with the tests as they were:\n" + out[-3000:]
             regress = self.proj.get("regress")
             if ok and regress and not task.free_tests and _fail_fast(regress) != task.check:
                 # The task's own check is narrow and fast; everything else is run once, here.
@@ -995,6 +1107,11 @@ class _Run:
                                 "to build is missing, a later task has to build it.\n")
                 break
             self.log(f"[{task.id}] check failed")
+            if fault.exists() and not task.free_tests:
+                # The session says a test is wrong. More attempts cannot settle that; reviewers can.
+                self.claim = fault.read_text(errors="replace")[:3000]
+                self.log(f"[{task.id}] the session reports a faulty test; reviewers decide now: {self.claim[:300]}")
+                break
         return ok, out, attempt
 
     # --- recovery: when a task has used all its attempts ---------------------------------
@@ -1003,8 +1120,11 @@ class _Run:
         if out.startswith(_ACCEPTED_BUT) or out == _NO_CHANGE:
             return False                 # the tests pass: they are not what stands in the way
         files = _files_in_check(self.root, task.check)
+        claim = getattr(self, "claim", "")
         text = (f"Task:\n{task.prompt}\n\nCheck command: {task.check}\n\nEnd of its output after "
-                f"{task.attempts} failed attempts:\n{out[-5000:]}\n\n"
+                f"failed attempts:\n{out[-5000:]}\n\n" + (
+                    "The programmer claims a test is at fault (verify it against the test's text below; "
+                    f"a programmer can be wrong or lazy):\n{claim}\n\n" if claim else "")
                 + _read_files(self.root, [*self.proj.get("context", []), *files], 90_000))
         raw = ask_model("review", _DISPUTE, text, _VERDICT, 1500)
         try:
@@ -1015,7 +1135,7 @@ class _Run:
         if verdict.get("fault") != "tests":
             return False
         try:                                    # tests are the contract: one opinion does not change them
-            second = json.loads(ask_model(self.second_reviewer(), _DISPUTE, text, _VERDICT, 1500, fallback=False))
+            second = json.loads(self.ask_second(_DISPUTE, text, _VERDICT, 1500))
         except ValueError:
             second = {}
         if second.get("fault") != "tests":
@@ -1024,7 +1144,8 @@ class _Run:
         fix = Task(task.id, task.prompt, task.check, 2, task.timeout_s, None, True)
         ok, _, _ = self.attempt_task(fix, extra=(
             "This task failed repeatedly and a reviewer believes the acceptance tests are at fault:\n"
-            f"{verdict.get('reason')}\n\nCheck that claim against the specification. If a test really "
+            f"{verdict.get('reason')}\n" + (f"The programmer who hit it wrote:\n{claim}\n" if claim else "") +
+            "\nCheck that claim against the specification. If a test really "
             "contradicts the specification or expects a miscalculated value, correct that test and say so "
             "in a comment next to it. Change nothing else in the tests and never weaken a test that agrees "
             "with the specification. Then finish the task."))
@@ -1188,7 +1309,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         # stopping would only make a person restart the same command.
         best = _passed(out)
         for _ in range(int(proj.get("extra_rounds", 3))):
-            if ok or task.free_tests:
+            if ok or task.free_tests or getattr(run, "claim", ""):
                 break
             before = _fingerprint(root)
             log(f"[{task.id}] not passing yet ({best} tests pass); another round on the work so far")
@@ -1202,9 +1323,19 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
             best = max(best, now)
         how = ""
         if not ok and recover and not task.free_tests:
+            claimed = getattr(run, "claim", "")
             if run.dispute(task, out):
                 ok, how = True, " after the tests were corrected"
-            elif not out.startswith(_ACCEPTED_BUT) and out != _NO_CHANGE \
+            elif claimed:
+                # The claim was examined and not shared: the task goes on, and the session is told so.
+                log(f"[{task.id}] reviewers do not share the claim of a faulty test; the task goes on")
+                ok, out, more = run.attempt_task(task, extra=(
+                    "An earlier session on this task stopped with the claim that a test is at fault:\n"
+                    f"{claimed[:1500]}\nReviewers examined it and did not agree; the tests stand as they "
+                    "are. Make the program pass them."))
+                attempt += more
+        if not ok and recover and not task.free_tests:
+            if not out.startswith(_ACCEPTED_BUT) and out != _NO_CHANGE \
                     and sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 3 \
                     and run.split(task, out):
                 usage, _ = _tokens_since(root, offset)
