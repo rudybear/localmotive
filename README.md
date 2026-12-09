@@ -178,7 +178,11 @@ outside the tests:
   off does not turn every two-reviewer rule into a refusal; a session that finds a test no
   correct program could pass writes `.localmotive/test-fault.md` and stops, and the reviewers
   decide at once (a model had diagnosed such a test in its first session and was sent back
-  twice more, because it may not touch tests).
+  twice more, because it may not touch tests); the audit is shown what the task added to the
+  notes, since a task that measures or verifies leaves no code; the full check leaves out the
+  tests of tasks that are still to be built; and a task the reviewers sent back although its
+  check passes is no longer raced, because "first passing check" is then won by the lane that
+  does least: the main model works alone on what the reviewers named.
 - **Size follows the request.** For a change to an existing program the expectations are as long
   as the request (three lines suffice), a small change is one build stage, criteria are one or
   two sentences, a test may cover several criteria in one run of the program, and new tests are

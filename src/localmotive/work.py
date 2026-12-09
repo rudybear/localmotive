@@ -812,6 +812,10 @@ class _Run:
     def racers(self, task: Task) -> list[str]:
         if task.free_tests:
             return []
+        # Reviewers sent this task back although its check passes: from here on "first passing check"
+        # is won by whichever lane does least. The main model works alone on what the reviewers named.
+        if (self.state / f"rejected-{task.id}.txt").exists():
+            return []
         names = self.proj.get("racers")
         if names is None:
             names = [x for x in os.environ.get("LOCALMOTIVE_RACERS", "").split(",") if x.strip()]
@@ -1057,6 +1061,9 @@ class _Run:
                                capture_output=True, text=True).stdout.strip()
         l_ok, l_out = self.check(task) if dirty else (True, "")
         leftover = "" if l_ok else l_out
+        sent_back = self.state / f"rejected-{task.id}.txt"
+        if l_ok and sent_back.exists():          # an earlier run ended with the reviewers' finding
+            leftover = sent_back.read_text(errors="replace")
         review = _critique(self.root, task, self.log) if task.critique else ""
         rules = _RULES if not task.free_tests else re.sub(
             r"- Do not change, delete or skip existing tests.*?(?=\n- What the program prints)", "", _RULES, flags=re.S).replace("\n\n-", "\n-")
@@ -1098,7 +1105,10 @@ class _Run:
                 prompt += ("\n\nNote left by the previous session on this task (it may be wrong; verify before "
                            f"relying on it):\n```\n{note.read_text()[-3000:]}\n```")
             before_print = _fingerprint(self.root)
-            if attempt > 1 or leftover:
+            if (out or leftover).startswith(_ACCEPTED_BUT):
+                prompt += ("\n\nA previous attempt at this task was sent back. Its work is in the files:"
+                           f"\n```\n{(out or leftover)[-3500:]}\n```")
+            elif attempt > 1 or leftover:
                 prompt += (f"\n\nA previous attempt at this task left the check failing. Its work is in the "
                            f"files. End of the check output:\n```\n{(out or leftover)[-3500:]}\n```\n"
                            f"Find the cause and fix it.")
@@ -1138,6 +1148,7 @@ class _Run:
                     ok, out = False, (f"{_ACCEPTED_BUT} reviewers who compared the task with the changes "
                                       "found that the work is not really done:\n" + missing +
                                       "\nBuild what is missing; do not merely report it.")
+                    (self.state / f"rejected-{task.id}.txt").write_text(out)    # kept across restarts
                     if attempt >= task.attempts:
                         break
                     continue
@@ -1419,6 +1430,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
              "commit", "-q", "-m", f"{task.id}: done by {run.last_winner} in {attempt} attempt(s){how}")
         (run.state / f"base-{task.id}.txt").unlink(missing_ok=True)
         (run.state / f"base-{task.id}.notes").unlink(missing_ok=True)
+        (run.state / f"rejected-{task.id}.txt").unlink(missing_ok=True)
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")

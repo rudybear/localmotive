@@ -447,3 +447,32 @@ def test_audit_sees_what_the_task_recorded_in_the_notes(tmp_path, monkeypatch):
     (tmp_path / ".localmotive/other.txt").write_text("runner state, not for the reviewer\n")
     assert run.audited(run.tasks[0]) == ""
     assert "240 MB peak" in calls[0][1] and "runner state" not in calls[0][1] and "older note" not in calls[0][1]
+
+
+def test_work_the_reviewers_sent_back_is_not_raced_again(tmp_path, monkeypatch):
+    from localmotive.work import run_plan
+    monkeypatch.setenv("LOCALMOTIVE_RACERS", "m1,m2")
+    calls = _reviews(monkeypatch, {"review": {"done": False, "missing": "only a skeleton"},
+                                   "alt3": {"done": False, "missing": "a skeleton"}})
+    # Every session appends the model it ran as; the work is "complete" from the third session on.
+    agent = _agent(tmp_path, "m = sys.argv[sys.argv.index('--model') + 1]\n"
+                             "f = pathlib.Path('who.txt')\nf.write_text((f.read_text() if f.exists() else '') + m + '\\n')\n"
+                             "pathlib.Path('.localmotive/seen').open('a').write(('sent back' in sys.argv[-1] and 'S' or '-'))\n")
+    proj = tmp_path / "p"
+    (proj / ".localmotive").mkdir(parents=True)
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 2\nextra_rounds = 0\nrecover = false\nracers = []\n\n'
+                                    '[[task]]\nid = "t"\ncheck = "test -f who.txt"\nprompt = "p"\n')
+    import subprocess
+    for cmd in (["init", "-q"], ["add", "plan.toml"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 1
+    assert (proj / ".localmotive/rejected-t.txt").exists()
+    assert (proj / ".localmotive/seen").read_text() == "-S"               # the second session was told
+    run2_logs = []
+    from localmotive.work import _Run
+    run = _Run(proj / "plan.toml", agent, run2_logs.append)
+    run.proj["racers"] = ["m1"]
+    assert run.racers(run.tasks[0]) == []                                # a later run: still the main model alone
+    (proj / ".localmotive/rejected-t.txt").unlink()
+    assert run.racers(run.tasks[0]) == ["m1"]
