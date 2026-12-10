@@ -46,6 +46,9 @@ def replay(project: Path, tasks: list[str], out: Path, label: str, plan: str = "
         mine = [r for r in mine if r.get("task") == task]
         row = {"task": task, "ok": bool(mine and mine[-1].get("ok")), **{
             k: sum(r.get(k, 0) for r in mine) for k in ("attempts", "seconds", "prompt_tokens", "output_tokens", "llm_calls")}}
+        # Tokens of every lane count, not only the winner's: racing buys time with them.
+        row["prompt_tokens"] += sum(r.get("lane_prompt_tokens", 0) for r in mine)
+        row["output_tokens"] += sum(r.get("lane_output_tokens", 0) for r in mine)
         (dest.parent / f"{task}.json").write_text(json.dumps(row))
         rows.append(row)
     return rows

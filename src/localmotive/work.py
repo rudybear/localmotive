@@ -531,7 +531,9 @@ class _Run:
         self.state.mkdir(exist_ok=True)
         self.base_print = ""
         self.journal = self.state / "work.jsonl"
-        self.model = self.proj.get("model", "localmotive/coder")
+        # $LOCALMOTIVE_MODEL: the same plan built by another model (an evaluation run), not a project setting.
+        self.model = os.environ.get("LOCALMOTIVE_MODEL") or self.proj.get("model", "localmotive/coder")
+        self.lane_usage = {"lane_prompt_tokens": 0, "lane_output_tokens": 0}    # what racing lanes spent
         self.mem = self.proj.get("memory_max", "8G") or None
         self.check_timeout = float(self.proj.get("check_timeout_s", 300))
         self.last_winner = self.model
@@ -858,9 +860,14 @@ class _Run:
                     continue
                 shown[lane] = got
             lanes.append((model, lane))
+        marks = {lane: _tokens_since(lane, 0)[1] for _, lane in lanes[1:]}      # a lane's trace starts as a copy
         try:
             return self._race(task, lanes, prompt, skip, {d: v[1] for d, v in shown.items()})
         finally:
+            for lane, mark in marks.items():
+                spent, _ = _tokens_since(lane, mark)
+                self.lane_usage["lane_prompt_tokens"] += spent["prompt_tokens"]
+                self.lane_usage["lane_output_tokens"] += spent["output_tokens"]
             for proc, _ in shown.values():
                 proc.terminate()
 
@@ -1361,6 +1368,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         _, offset = _tokens_since(root, 0)
         t0 = time.monotonic()
         run.last_winner = run.model
+        run.lane_usage = dict.fromkeys(run.lane_usage, 0)
         before = _fingerprint(root)
         ok, out, attempt = run.attempt_task(task)
         # A planning step whose sessions wrote part of the document and ran out goes on from what is there.
@@ -1417,7 +1425,8 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
                 continue
         usage, _ = _tokens_since(root, offset)
         row = {"task": task.id, "ok": ok, "attempts": attempt, "seconds": round(time.monotonic() - t0, 1),
-               "ts": int(time.time()), "model": run.last_winner, **usage}
+               "ts": int(time.time()), "model": run.last_winner, **usage,
+               **{k: v for k, v in run.lane_usage.items() if v}}
         with run.journal.open("a") as f:
             f.write(json.dumps(row) + "\n")
         log(f"[{task.id}] {'done' if ok else 'FAILED'}{how} in {row['seconds']}s, {attempt} attempt(s), "
