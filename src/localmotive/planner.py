@@ -268,6 +268,9 @@ same thing twice.
 - Leave other stages' criteria to their own sessions.
 - These tests will be run when only stages 1 to {num} are built. They must not require anything
   that SPEC.md assigns to a later stage (later options, later report fields, later output files).
+- They are run again after every later stage, for as long as the program lives. Test what stage
+  {num} adds, never that something a later stage adds is still absent (an empty page body, an
+  option that is refused, a field that is missing): such a test fails as soon as the program grows.
 - The file must be collected without error: `uv run pytest --collect-only -q`.
 """ + _TEST_RULES
 

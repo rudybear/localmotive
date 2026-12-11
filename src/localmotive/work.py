@@ -217,6 +217,7 @@ unless the old value was demonstrably wrong. Answer justified=true only if every
 is of the justified kind, and give the reason in under 80 words."""
 
 _ACCEPTED_BUT = "The task's check passes, but"
+_FULL_FAILS = _ACCEPTED_BUT + " the full check"      # an earlier test fails: that test may be the faulty part
 
 _NO_CHANGE = ("The check passes, but no file was changed, and this check already passed before the task "
               "began: it does not measure this task. Build what the task text describes.")
@@ -526,7 +527,8 @@ def _files_in_check(root: Path, check: str) -> list[str]:
 
 _DISPUTE = ("An implementation keeps failing its acceptance check. Decide where the fault "
             "is. Answer 'tests' only if a test contradicts the specification, expects a value "
-            "that is miscalculated, or cannot pass for any correct implementation; name the test "
+            "that is miscalculated, cannot pass for any correct implementation, or demands that "
+            "something the specification adds in a later stage is absent; name the test "
             "and say exactly what is wrong. Otherwise answer 'code'.")
 
 _VERDICT = {"type": "object", "required": ["fault", "reason"],
@@ -1177,8 +1179,15 @@ class _Run:
                 if not ok:
                     failed = ", ".join(sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+)", rout, re.M)))[:6])
                     self.log(f"[{task.id}] its own check passes, but the full check fails: {failed or rout[-300:]}")
-                    out = (f"{_ACCEPTED_BUT} the full check of the project (`{regress}`) fails: this "
-                           f"task broke something that worked. End of its output:\n{rout[-3500:]}")
+                    out = (f"{_FULL_FAILS} of the project (`{regress}`) fails: this task broke something "
+                           "that worked. If the failing test demands what the specification no longer wants "
+                           "once this task is built (for example that something this task adds is absent), "
+                           "do not work around it and do not edit it: report it in `.localmotive/test-fault.md` "
+                           f"as the rules say. End of its output:\n{rout[-3500:]}")
+                    if fault.exists():
+                        self.claim = fault.read_text(errors="replace")[:3000]
+                        self.log(f"[{task.id}] the session reports a faulty test; reviewers decide now: {self.claim[:300]}")
+                        break
                     if attempt >= task.attempts:
                         break
                     continue
@@ -1225,11 +1234,17 @@ class _Run:
     # --- recovery: when a task has used all its attempts ---------------------------------
     def dispute(self, task: Task, out: str) -> bool:
         """Ask the reviewer whether the tests or the code are at fault; repair the tests if it is them."""
-        if out.startswith(_ACCEPTED_BUT) or out == _NO_CHANGE:
+        broke = out.startswith(_FULL_FAILS)
+        if (out.startswith(_ACCEPTED_BUT) and not broke) or out == _NO_CHANGE:
             return False                 # the tests pass: they are not what stands in the way
         files = _files_in_check(self.root, task.check)
+        check = task.check
+        if broke:                        # the tests that fail are an earlier task's: those are the ones in question
+            files += [f for f in dict.fromkeys(n.split("::")[0] for n in re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M))
+                      if f not in files and (self.root / f).is_file()]
+            check = f"({task.check}) && ({self.without_pending(task, _fail_fast(self.proj.get('regress', 'true')))})"
         claim = getattr(self, "claim", "")
-        text = (f"Task:\n{task.prompt}\n\nCheck command: {task.check}\n\nEnd of its output after "
+        text = (f"Task:\n{task.prompt}\n\nCheck command: {check}\n\nEnd of its output after "
                 f"failed attempts:\n{out[-5000:]}\n\n" + (
                     "The programmer claims a test is at fault (verify it against the test's text below; "
                     f"a programmer can be wrong or lazy):\n{claim}\n\n" if claim else "")
@@ -1249,7 +1264,7 @@ class _Run:
         if second.get("fault") != "tests":
             self.log(f"[{task.id}] a second reviewer does not find the tests at fault; they stay as they are")
             return False
-        fix = Task(task.id, task.prompt, task.check, 2, task.timeout_s, None, True)
+        fix = Task(task.id, task.prompt, check, 2, task.timeout_s, None, True)
         ok, _, _ = self.attempt_task(fix, extra=(
             "This task failed repeatedly and a reviewer believes the acceptance tests are at fault:\n"
             f"{verdict.get('reason')}\n" + (f"The programmer who hit it wrote:\n{claim}\n" if claim else "") +

@@ -585,3 +585,30 @@ def test_independent_tasks_are_built_side_by_side_and_a_clash_is_built_in_the_pr
     assert "does not fit beside" in text
     done = subprocess.run(["git", "log", "--format=%s"], cwd=proj, capture_output=True, text=True).stdout
     assert all(f"{x}: done by" in done for x in "abcz")
+
+
+def test_an_earlier_test_that_a_later_task_must_break_goes_to_the_reviewers(tmp_path, monkeypatch):
+    import subprocess
+    from localmotive.work import run_plan
+    calls = _reviews(monkeypatch, {"review": {"fault": "tests", "reason": "pins the unfinished state", "done": True, "missing": ""},
+                                   "alt3": {"fault": "tests", "reason": "same"}})
+    monkeypatch.setenv("LOCALMOTIVE_REVIEWERS", "review,alt3")
+    proj = tmp_path / "p"
+    (proj / "tests").mkdir(parents=True)
+    # The old test demands that the new file is absent. The build session cannot satisfy both; the
+    # repair session (it may edit tests) corrects the old test.
+    (proj / "tests/test_old.py").write_text("import os\ndef test_old():\n    assert not os.path.exists('new.txt')\n")
+    (proj / "tests/test_new.py").write_text("import os\ndef test_new():\n    assert os.path.exists('new.txt')\n")
+    agent = _agent(tmp_path, "p = sys.argv[-1]\npathlib.Path('new.txt').write_text('n')\n"
+                             "if 'believes the acceptance tests are at fault' in p:\n"
+                             "    pathlib.Path('tests/test_old.py').write_text('def test_old():\\n    pass\\n')\n")
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 2\nextra_rounds = 0\n'
+                                    'regress = "python -m pytest -q tests"\n\n[[task]]\nid = "t"\n'
+                                    'check = "python -m pytest -q tests/test_new.py"\nprompt = "make new"\n')
+    (proj / ".gitignore").write_text(".localmotive/*\n__pycache__/\n.pytest_cache/\n")
+    for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0
+    assert "after the tests were corrected" in "\n".join(logs)
+    assert any("tests/test_old.py" in c[1] for c in calls)                 # reviewers were shown the old test
