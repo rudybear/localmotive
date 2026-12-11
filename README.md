@@ -202,6 +202,22 @@ outside the tests:
   each in a clone at the commit before it was accepted, and `localmotive replay --out PATH` prints
   attempts, seconds and tokens per task and per solved task for every label: run it once per
   model, fleet or runner version and compare.
+  First measurement (one run per configuration, so only large differences mean anything): 14
+  finished build tasks of two projects (SQL over CSV in Rust, a Redis-protocol server in C) built
+  again by the main model alone and by a race of six lanes on four machines.
+
+  | Configuration | Accepted | Attempts | Seconds per task | Prompt tokens | Output tokens |
+  |---|---|---|---|---|---|
+  | main model alone | 14 of 14 | 16 | 279 | 21.8 M | 0.45 M |
+  | race, six lanes | 14 of 14 | 15 | 289 | 51.5 M | 1.11 M |
+
+  The race was not faster (23% faster on one project, 30% slower on the other) and used 2.4 times
+  the tokens. Every race was won by a lane of the main model on the main machine; the other three
+  machines never came first. So racing is off unless asked for, and the same slots are used for
+  different work instead: tasks marked `parallel = true` (the test files of different stages) are
+  each built by a runner of its own in a copy of the project, `lanes` at a time (default 3), and
+  their changes are applied to the project one after another; one that does not apply beside the
+  others is built again in the project.
 - **Where the time went.** `localmotive timing --dir D [--task c6-]` shows, per task, how long the
   model worked, how long tools ran inside sessions and the rest (the runner's checks, probes,
   waiting), with context sizes and output speed, and names the waste it can see.
@@ -337,7 +353,7 @@ turns and shorter sessions matter more than shorter tool output.
 | Task runner with checked tasks, guard rails, handoff notes | done |
 | Script compiler | done (sequences and one-parameter templates) |
 | Classifier decider (small routing model) | not started; no client in use sends `auto` (42,000 logged requests all named their role) |
-| Evaluation: tokens and wall-clock per solved task | `localmotive replay`; no published numbers yet |
+| Evaluation: tokens and wall-clock per solved task | `localmotive replay`; first numbers above |
 | Learned decider trained on the decision log | measured, not built: on 42,000 logged requests a model fitted to what is known when routing cut the latency error by 5% (3.06 s to 2.91 s mean on the main host), while knowing the reply length cuts it to 0.75 s. The unknown is how long the reply will be, and nothing logged predicts it |
 
 ## Limits to know about
