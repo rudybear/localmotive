@@ -189,6 +189,15 @@ outside the tests:
   run against the existing build before any code is written, so a test that fails for a reason
   of its own is corrected while that is cheap. Reviewers are given the stages under review, not
   the first pages of the specification.
+- **A check runs its own stage.** A task's check runs the tests of its own build stage; `regress`
+  in `[project]` is the whole suite, which the runner runs once each time a task's own check has
+  passed, without the tests of tasks not built yet. The plan check rejects a plan whose checks
+  repeat earlier test files.
+- **Notes stay short.** When `.localmotive/notes.md` passes 16,000 characters, a model rewrites it
+  between tasks to what a later session needs (build and test commands, pitfalls, decisions,
+  measured numbers); the full text goes to `notes-archive.md`. A rewrite that is empty, too long
+  or not a list is discarded. On a real 75,000-character file this gave 8,400 characters that
+  still held the first day's build facts, which the earlier rule (hand over the recent end) lost.
 - **Evaluation.** `localmotive replay DIR --tasks a,b --label NAME` builds finished tasks again,
   each in a clone at the commit before it was accepted, and `localmotive replay --out PATH` prints
   attempts, seconds and tokens per task and per solved task for every label: run it once per
@@ -220,6 +229,22 @@ outside the tests:
 - **Gap inspection** (`localmotive gaps --dir D`): after a build, one session marks each expectation
   as met, citing the source line, or missing; a second tries to refute it. What is missing is
   written as a change request for `localmotive plan --extend`.
+- **Hostile checks** (`localmotive challenge --dir D`, and at the end of `plan --build` unless
+  `--no-challenge`): the tests and the code come from one plan, so what the plan did not think of is
+  in neither. Two fresh sessions are given only the owner's goal and the built program and are told
+  to break it, one on the forms of input it accepts (features combined, negated and alternate
+  spellings, boundary values), one on what it keeps and how it fails (restart, kill -9, time,
+  bad input). Each hands in commands that fail now, with the expected value computed
+  independently of the program. A command counts only when it fails twice and two reviewers,
+  reading the goal, both find the program at fault and not the command. What is confirmed is
+  added to `probes.toml` as `found-*` and written as a change request, which `plan --build`
+  carries out once. On two finished projects whose tests and probes all passed, this confirmed
+  9 of 10 and 7 of 8 commands handed in, among them three of the five defects a person had found
+  there by hand (it missed table aliases and BETWEEN) and eight more nobody had noticed (an
+  aggregate over zero rows printing no row, a file read twice where once was promised, a header
+  printed before an error, `SET k v EX 0` accepted). One hand-in rested on a wrong belief about
+  the reference behaviour, and a reviewer threw it out. A second model as hunter was worse than
+  none: 37 minutes and nothing handed in, where the coder model needed 4 to 17.
 - **Audit**: after a task's check passes, a reviewer compares the diff with the task. On the last
   attempt a second reviewer decides, and tests are changed only when two reviewers find them wrong.
 
