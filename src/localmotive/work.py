@@ -1044,9 +1044,8 @@ class _Run:
             return self.ask_second(system, text, schema, max_tokens)
         return ask_model(role, system, text, schema=schema, max_tokens=max_tokens, fallback=False)
 
-    def audit(self, task: Task, role: str = "review") -> tuple[str, str]:
-        """After the check passes: does the change build what the task asks, or only satisfy the tests?
-        Returns ("done", ""), ("missing", what) or ("unjudged", why). The same diff is not asked twice."""
+    def audit_text(self, task: Task) -> tuple[str, str]:
+        """What a reviewer of this task reads: ("", the changes) or ("unjudged", why there is nothing to read)."""
         _git(self.root, "add", "-A", "-N", "--", ".", ":!.localmotive")
         r = subprocess.run(["git", "diff", self.base(task), "--", ".", ":!.localmotive", ":!*.lock", ":!third_party",
                             ":!*.png", f":!{os.path.relpath(self.path, self.root)}"],
@@ -1061,10 +1060,21 @@ class _Run:
         notes = self.notes_since(task)
         if notes.strip():
             diff += ("\n```\n\n## Added to .localmotive/notes.md during this task\n```\n" + notes[-8000:])
-        if not role:
-            return "unjudged", "no second reviewer is configured"
         if len(diff) > 60_000:
             diff = diff[:45_000] + "\n... (diff cut) ...\n" + diff[-15_000:]
+        return "", diff
+
+    def audit(self, task: Task, role: str = "review", text: str | None = None) -> tuple[str, str]:
+        """After the check passes: does the change build what the task asks, or only satisfy the tests?
+        Returns ("done", ""), ("missing", what) or ("unjudged", why). The same diff is not asked twice.
+        `text`: the changes as read earlier (an audit made while the next task is being built)."""
+        if text is None:
+            state, text = self.audit_text(task)
+            if state:
+                return state, text
+        diff = text
+        if not role:
+            return "unjudged", "no second reviewer is configured"
         key = role + hashlib.sha1((task.prompt + diff).encode()).hexdigest()
         cache = getattr(self, "_audits", {})
         self._audits = cache
@@ -1072,7 +1082,7 @@ class _Run:
             return cache[key]
         reply = self._ask(role, _AUDIT, f"## Task\n{task.prompt}\n\n## Changes\n```diff\n{diff}\n```",
                           {"type": "object", "required": ["done", "missing"],
-                           "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}}, 1500)
+                           "properties": {"done": {"type": "boolean"}, "missing": {"type": "string"}}}, 6000)
         try:
             verdict = json.loads(reply)
             done = verdict["done"]
@@ -1081,25 +1091,104 @@ class _Run:
         cache[key] = ("done", "") if done is True else ("missing", str(verdict.get("missing", "")).strip()[:1500])
         return cache[key]
 
-    def audited(self, task: Task) -> str:
+    def verdict(self, task: Task, text: str | None = None) -> tuple[str, str, str]:
         """The audit with its rule: a finding goes back to the programmer only when two reviewers share it
-        (one reviewer alone was wrong often enough to cost hours). Returns the finding, or ''."""
-        state, missing = self.audit(task)
+        (one reviewer alone was wrong often enough to cost hours). Returns (finding, line for the log,
+        line for the notes); writes nothing, so it can run beside a session."""
+        state, missing = self.audit(task, text=text)
         if state == "unjudged":
-            self.log(f"[{task.id}] not audited: {missing}")
-            return ""
+            return "", f"[{task.id}] not audited: {missing}", ""
         if state == "done":
-            return ""
-        state2, second = self.audit(task, role=self.second_reviewer())
+            return "", "", ""
+        state2, second = self.audit(task, role=self.second_reviewer(), text=text)
         if state2 == "missing":
-            return missing + "\nSecond reviewer: " + second
-        self.log(f"[{task.id}] one reviewer finds the work incomplete, " + (
+            return missing + "\nSecond reviewer: " + second, "", ""
+        return "", (f"[{task.id}] one reviewer finds the work incomplete, " + (
             "the second does not" if state2 == "done" else f"and no second opinion could be had ({second})")
-            + f"; accepted. The finding: {missing[:300]}")
-        with (self.state / "notes.md").open("a") as f:
-            f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted although one reviewer "
-                    f"found it incomplete: {missing[:400]}\n")
-        return ""
+            + f"; accepted. The finding: {missing[:300]}"), (
+            f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted although one reviewer "
+            f"found it incomplete: {missing[:400]}\n")
+
+    def _settled(self, got: tuple[str, str, str]) -> str:
+        finding, line, note = got
+        if line:
+            self.log(line)
+        if note:
+            with (self.state / "notes.md").open("a") as f:
+                f.write(note)
+        return finding
+
+    def audited(self, task: Task) -> str:
+        """The audit, waited for. Returns the finding two reviewers share, or ''."""
+        return self._settled(self.verdict(task))
+
+    # --- the audit beside the next task ---------------------------------------------------
+    # Waiting for the reviewers after every task was 17 of the 60 minutes of coding in a measured
+    # build: they are other machines and slower ones. The check and the whole suite have passed when
+    # the audit begins, so the next task starts on the work as it is and the reviewers read meanwhile.
+    # What two of them find missing is built by a task of its own, straight after the one in progress.
+    late = None                         # (task, future) of the audit in progress
+    fixes: list = []                    # repair tasks waiting to be put into the run
+    later = False                       # this run puts audits beside the next task
+
+    def audit_later(self, task: Task) -> None:
+        """Begin the audit of a task whose check has passed; the one begun before it is settled first."""
+        state, text = self.audit_text(task)
+        self.settle_audit()
+        if state:
+            self.log(f"[{task.id}] not audited: {text}")
+            return
+        (self.state / "audit-pending.json").write_text(json.dumps(
+            {"id": task.id, "prompt": task.prompt, "check": task.check, "timeout_s": task.timeout_s, "text": text}))
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        self.late = (task, pool.submit(self.verdict, task, text))
+        pool.shutdown(wait=False)
+
+    def resume_audit(self) -> None:
+        """An audit that a stopped run left unfinished is asked again; repairs it had ordered are taken up."""
+        f, done = self.state / "audit-pending.json", {r["task"] for r in self.rows() if r.get("ok")}
+        self.fixes = [self._fix(d) for d in self._fix_file() if d["id"] not in done]
+        if f.exists():
+            d = json.loads(f.read_text())
+            task = Task(d["id"], d["prompt"], d["check"], 1, float(d["timeout_s"]))
+            pool = concurrent.futures.ThreadPoolExecutor(1)
+            self.late = (task, pool.submit(self.verdict, task, d["text"]))
+            pool.shutdown(wait=False)
+
+    def _fix_file(self) -> list[dict]:
+        f = self.state / "audit-fixes.json"
+        return json.loads(f.read_text()) if f.exists() else []
+
+    @staticmethod
+    def _fix(d: dict) -> Task:
+        return Task(d["id"], d["prompt"], d["check"], 3, float(d["timeout_s"]))
+
+    def settle_audit(self) -> None:
+        """Wait for the audit in progress. A finding becomes a repair task in `fixes`."""
+        if not self.late:
+            return
+        (task, future), self.late = self.late, None
+        try:
+            got = future.result()
+            finding = self._settled(got)
+            if not got[1] and not finding:
+                self.log(f"[{task.id}] audited beside the next task")
+        except Exception as e:  # noqa: BLE001 - a reviewer that broke must not stop the build
+            finding = ""
+            self.log(f"[{task.id}] not audited: {e}")
+        (self.state / "audit-pending.json").unlink(missing_ok=True)
+        if not finding:
+            return
+        self.log(f"[{task.id}] its check passed and later work was begun, but two reviewers find the work "
+                 f"incomplete; a repair task follows: {finding[:300]}")
+        d = {"id": task.id + "-audit", "check": task.check, "timeout_s": task.timeout_s, "prompt": (
+            f"The task below was accepted when its tests passed, and later tasks have been built on it since. "
+            "Two reviewers who compared its changes with its text found that the work is not really done:\n\n"
+            f"{finding}\n\nBuild what is missing, in the code as it is now; do not merely report it, and do "
+            "not redo what is there. If, after reading the code, a point is in fact built, say where.\n\n"
+            f"The task was:\n{task.prompt}")}
+        (self.state / "audit-fixes.json").write_text(json.dumps(self._fix_file() + [d]))
+        self.fixes.append(self._fix(d))
 
     def attempt_task(self, task: Task, extra: str = "") -> tuple[bool, str, int]:
         """Fresh sessions until the check passes or attempts run out. Returns (ok, check output, attempts)."""
@@ -1200,7 +1289,9 @@ class _Run:
                     if attempt >= task.attempts:
                         break
                     continue
-            if ok and (task.audit or not task.free_tests) and self.proj.get("audit", True):
+            due = ok and (task.audit or not task.free_tests) and self.proj.get("audit", True)
+            late = due and self.later and not task.id.endswith("-audit")
+            if due and not late:
                 missing = self.audited(task)
                 if missing:
                     self.log(f"[{task.id}] check passes, but two reviewers find the work incomplete: {missing[:300]}")
@@ -1231,6 +1322,8 @@ class _Run:
                         f.write(f"- {time.strftime('%Y-%m-%d')}: runner: task `{task.id}` was accepted although "
                                 "its session changed no file (its check already passed). If what it was meant "
                                 "to build is missing, a later task has to build it.\n")
+                if late:
+                    self.audit_later(task)
                 break
             self.log(f"[{task.id}] check failed")
             if fault.exists() and not task.free_tests:
@@ -1492,7 +1585,16 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
     root, proj = run.root, run.proj
     i = 0
     tried_beside: set[str] = set()
-    while i < len(run.tasks):
+    run.later = not only and bool(proj.get("audit_later", True))
+    if run.later:
+        run.resume_audit()
+    while True:
+        if i >= len(run.tasks):
+            run.settle_audit()          # the last task's audit is waited for: nothing is left to build meanwhile
+        while run.fixes:
+            run.tasks.insert(i, run.fixes.pop())
+        if i >= len(run.tasks):
+            break
         task = run.tasks[i]
         i += 1
         if only and task.id != only:
@@ -1561,7 +1663,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         if not ok and recover and not task.free_tests:
             if not out.startswith(_ACCEPTED_BUT) and out != _NO_CHANGE \
                     and sum(1 for r in rows if r.get("split") and task.id.startswith(r["task"] + "-")) < 3 \
-                    and run.split(task, out):
+                    and not task.id.endswith("-audit") and run.split(task, out):
                 usage, _ = _tokens_since(root, offset)
                 with run.journal.open("a") as f:
                     f.write(json.dumps({"task": task.id, "ok": False, "split": True, "attempts": attempt,

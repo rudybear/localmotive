@@ -460,7 +460,7 @@ def test_work_the_reviewers_sent_back_is_not_raced_again(tmp_path, monkeypatch):
                              "pathlib.Path('.localmotive/seen').open('a').write(('sent back' in sys.argv[-1] and 'S' or '-'))\n")
     proj = tmp_path / "p"
     (proj / ".localmotive").mkdir(parents=True)
-    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 2\nextra_rounds = 0\nrecover = false\nracers = []\n\n'
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 2\nextra_rounds = 0\nrecover = false\nracers = []\naudit_later = false\n\n'
                                     '[[task]]\nid = "t"\ncheck = "test -f who.txt"\nprompt = "p"\n')
     import subprocess
     for cmd in (["init", "-q"], ["add", "plan.toml"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
@@ -638,3 +638,44 @@ def test_an_earlier_test_that_a_later_task_must_break_goes_to_the_reviewers(tmp_
     assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0
     assert "after the tests were corrected" in "\n".join(logs)
     assert any("tests/test_old.py" in c[1] for c in calls)                 # reviewers were shown the old test
+
+
+def test_the_audit_runs_beside_the_next_task_and_a_finding_becomes_a_repair_task(tmp_path, monkeypatch):
+    import json, subprocess, time
+    import localmotive.work as work
+    from localmotive.work import run_plan
+    order = []
+
+    def ask(role, system, text, schema=None, max_tokens=0, fallback=True, timeout_s=None):
+        if "make a" not in text:
+            return json.dumps({"done": True, "missing": ""})
+        if "accepted when its tests passed" in text:                    # the repair task's own audit
+            order.append("audit of the repair")
+            return json.dumps({"done": True, "missing": ""})
+        time.sleep(1.5)                                                 # a slow reviewer
+        order.append(f"audit of a by {role}")
+        return json.dumps({"done": False, "missing": "a.txt is empty"})
+    monkeypatch.setattr(work, "ask_model", ask)
+    monkeypatch.setenv("LOCALMOTIVE_REVIEWERS", "review,alt3")
+    monkeypatch.setenv("LOCALMOTIVE_PI_EXT", "unused")
+    agent = _agent(tmp_path, "import re\nn = re.search(r'Task `([\\w-]+)`', sys.argv[-1]).group(1)\n"
+                             "pathlib.Path(n + '.txt').write_text(n)\n"
+                             "pathlib.Path('.localmotive/order').open('a').write(n + ' ')\n")
+    proj = tmp_path / "p"
+    (proj / ".localmotive").mkdir(parents=True)
+    task = '[[task]]\nid = "%s"\ncheck = "test -f %s.txt"\nprompt = "make %s"\n'
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 1\nextra_rounds = 0\nrecover = false\n\n'
+                                    + "\n".join(task % (x, x, x) for x in "abc"))
+    (proj / ".gitignore").write_text(".localmotive/*\n")
+    for cmd in (["init", "-q"], ["add", "."], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0, logs
+    # b was built while a was being audited; the repair came straight after b, before c.
+    assert (proj / ".localmotive/order").read_text().split() == ["a", "b", "a-audit", "c"]
+    assert any("a repair task follows: a.txt is empty" in x for x in logs)
+    done = [json.loads(x)["task"] for x in (proj / ".localmotive/work.jsonl").read_text().splitlines()]
+    assert done == ["a", "b", "a-audit", "c"] and "audit of the repair" in order
+    assert not (proj / ".localmotive/audit-pending.json").exists()
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0       # a second run: nothing left to do
+    assert (proj / ".localmotive/order").read_text().split() == ["a", "b", "a-audit", "c"]
