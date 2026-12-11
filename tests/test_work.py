@@ -476,3 +476,82 @@ def test_work_the_reviewers_sent_back_is_not_raced_again(tmp_path, monkeypatch):
     assert run.racers(run.tasks[0]) == []                                # a later run: still the main model alone
     (proj / ".localmotive/rejected-t.txt").unlink()
     assert run.racers(run.tasks[0]) == ["m1"]
+
+
+def _built(tmp_path):
+    import subprocess
+    proj = tmp_path / "p"
+    proj.mkdir()
+    (proj / "GOAL.md").write_text("A program `say` that prints yes, and with --no prints no.\n")
+    (proj / "say").write_text("#!/bin/sh\necho yes\n")
+    (proj / "say").chmod(0o755)
+    (proj / ".gitignore").write_text(".localmotive/*\n")
+    for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "built"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    return proj
+
+
+_HUNT_FILE = """[[challenge]]
+id = "no-flag"
+claim = "The goal says that with --no the program prints no; it prints yes."
+run = '''got=$(./say --no); want=no; test "$got" = "$want" || { echo "got: $got"; echo "want: $want"; exit 1; }'''
+
+[[challenge]]
+id = "shouts"
+claim = "The program should print YES in capitals when asked loudly, which it does not."
+run = '''got=$(./say --loud); want=YES; test "$got" = "$want" || { echo "got: $got"; echo "want: $want"; exit 1; }'''
+"""
+
+
+def test_a_hunters_command_must_fail_on_the_program_as_it_is(tmp_path):
+    from localmotive.challenge import verify_hunt
+    proj = _built(tmp_path)
+    (proj / ".localmotive").mkdir()
+    f = proj / ".localmotive/hunt-forms.toml"
+    f.write_text(_HUNT_FILE)
+    assert verify_hunt(proj, ".localmotive/hunt-forms.toml") == []
+    f.write_text(_HUNT_FILE.replace("want=no", "want=yes"))                 # passes now: shows no defect
+    assert any("passes on the program" in b for b in verify_hunt(proj, ".localmotive/hunt-forms.toml"))
+    f.write_text('tried = "little"\n')                                       # nothing found needs an account
+    assert verify_hunt(proj, ".localmotive/hunt-forms.toml")
+    f.write_text('tried = "%s"\n' % ("x" * 300))
+    assert verify_hunt(proj, ".localmotive/hunt-forms.toml") == []
+
+
+def test_only_what_two_reviewers_confirm_becomes_a_probe_and_a_request(tmp_path, monkeypatch):
+    import json
+    import localmotive.work as work
+    from localmotive.challenge import challenge
+    from localmotive.work import load_probes
+    proj = _built(tmp_path)
+    agent = _agent(tmp_path, "import os\nos.makedirs('.localmotive', exist_ok=True)\n"
+                             "pathlib.Path('.localmotive/hunt-forms.toml').write_text(%r)\n"
+                             "pathlib.Path('say').write_text('tampered')\n" % _HUNT_FILE)
+
+    def ask(role, system, text, schema=None, max_tokens=0, fallback=True, timeout_s=None):
+        if role == "alt3":
+            return ""                                                       # a reviewer that is off
+        return json.dumps({"why": "w", "verdict": "beyond" if "capitals" in text and role == "alt1" else "program"})
+    monkeypatch.setattr(work, "ask_model", ask)
+    monkeypatch.setenv("LOCALMOTIVE_REVIEWERS", "review,alt3,alt1")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=":")
+    found = challenge(proj, [("forms", "localmotive/alt1")], log=lambda _l: None, pi_bin=agent)
+    assert [c["id"] for c in found] == ["forms-no-flag"]                    # the other one: reviewers disagree
+    assert [p["id"] for p in load_probes(proj)] == ["found-forms-no-flag"]
+    assert "prints no" in (proj / ".localmotive/challenge-request.txt").read_text()
+    assert (proj / "say").read_text().startswith("#!/bin/sh")              # a hunter changes no project file
+    assert challenge(proj, [("forms", "localmotive/alt1")], log=lambda _l: None, pi_bin=agent) == []   # known already
+
+
+def test_long_notes_are_condensed_between_tasks_and_the_rest_is_kept(tmp_path, monkeypatch):
+    import localmotive.work as work
+    run, logs = _project(tmp_path, "true")
+    notes = run.state / "notes.md"
+    notes.write_text("- build with make\n" * 400)
+    assert run.prune_notes(limit=100_000) is False                          # short enough: untouched
+    monkeypatch.setattr(work, "ask_model", lambda *a, **k: "sorry")
+    assert run.prune_notes(limit=5000) is False and notes.read_text().count("make") == 400   # unusable rewrite
+    monkeypatch.setattr(work, "ask_model", lambda *a, **k: "## Build\n" + "- build with make; it takes 3 s\n" * 60)
+    assert run.prune_notes(limit=5000) is True
+    assert len(notes.read_text()) < 3200 and "notes-archive.md" in notes.read_text()
+    assert (run.state / "notes-archive.md").read_text().count("build with make") == 400

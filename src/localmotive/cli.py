@@ -102,7 +102,27 @@ def _plan(a) -> int:
             code = run_plan(write_tests_plan(project, a.model))
     if code == 0 and a.build:
         code = run_plan(project / "plan.toml")
+        # The build passed its own tests and the owner's probes. Now it is attacked from the goal alone;
+        # what is confirmed goes through the same pipeline once, as a change request.
+        if code == 0 and not a.no_challenge and not a.extend:
+            from .challenge import challenge
+            if challenge(project):
+                req = project / ".localmotive" / "challenge-request.txt"
+                return _plan(argparse.Namespace(goal=str(req), dir=str(project), model=a.model, build=True,
+                                                extend=True, ignore_preflight=True, no_challenge=True))
     return code
+
+
+def _challenge(a) -> int:
+    from pathlib import Path
+    from .challenge import challenge
+    hunters = [tuple(h.split("=", 1)) for h in a.hunters.split(",")] if a.hunters else None
+    found = challenge(Path(a.dir).resolve(), hunters)
+    for c in found:
+        print(f"- {c['id']}: {' '.join(c['claim'].split())}")
+    if found:
+        print(f"Pass .localmotive/challenge-request.txt to `localmotive plan ... --dir {a.dir} --extend --build`.")
+    return 6 if found else 0
 
 
 def _gaps(a) -> int:
@@ -265,7 +285,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--extend", action="store_true",
                    help="GOAL is a change request for a project this command already built in --dir")
     s.add_argument("--ignore-preflight", action="store_true", help="plan even if the machine check finds a fault")
+    s.add_argument("--no-challenge", action="store_true",
+                   help="with --build: do not attack the finished program and repair what is confirmed")
     s.set_defaults(fn=_plan)
+
+    s = sub.add_parser("challenge", help="attack a built program from its goal: failing commands, confirmed by two reviewers, become probes")
+    s.add_argument("--dir", required=True)
+    s.add_argument("--hunters", help="focus=model pairs, e.g. forms=localmotive/alt1,state=localmotive/coder")
+    s.set_defaults(fn=_challenge)
 
     s = sub.add_parser("gaps", help="inspect a built project: which expectations does the code really meet")
     s.add_argument("--dir", required=True)
@@ -309,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=_screen)
 
     s = sub.add_parser("verify", help="mechanical check of a planning stage's output (used as a task check)")
-    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split", "gaps"])
+    s.add_argument("kind", choices=["expectations", "feasibility", "change-feasibility", "change-stages", "spec-stage", "spec", "helpers", "tests", "plan", "split", "gaps", "challenges"])
     s.add_argument("--file", help="with `gaps`: the gaps file to check")
     s.add_argument("--dir", default=".")
     s.add_argument("--plan", default="plan.toml")

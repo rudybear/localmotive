@@ -301,6 +301,7 @@ Format:
     timeout_s = 1800
     check_timeout_s = 600
     memory_max = "16G"
+    regress = "./build.sh && uv run pytest -q -x"
     rules = "The tests under tests/ are the acceptance tests. Never edit, skip or delete them."
 
     [[task]]
@@ -314,8 +315,12 @@ Format:
 - One task per build stage of SPEC.md, in order; split a stage that needs more than about 400
   new lines. Between 6 and 20 tasks.
 - The first task creates `setup.sh`, `build.sh` and a skeleton that builds and runs.
-- Each check builds, then runs that stage's test file and every earlier one, so nothing regresses.
-  Every file `tests/test_*.py` must appear in some check, and the last task's check runs all of them.
+- Each check builds, then runs only that stage's own test file (two tasks that share a stage's
+  file each select their tests with `-k`). A check is run many times, so it must be quick. Every file
+  `tests/test_*.py` must appear in some check.
+- `regress` in `[project]` is the whole suite. The runner runs it once each time a task's own check
+  has passed, leaving out the tests of tasks not built yet; a task that breaks an earlier test is
+  not accepted. Do not repeat earlier test files in a task's check.
 - Verify with `localmotive verify plan --dir .` before you stop."""
 
 
@@ -973,6 +978,9 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             m = re.search(r"(\d+) tests? collected", out)
             if not m or int(m.group(1)) < max(15, len(_criteria(spec))):
                 bad.append(f"only {m.group(1) if m else 0} tests collected; the acceptance criteria need more")
+    elif kind == "challenges":
+        from .challenge import verify_hunt
+        bad += verify_hunt(project, file or "")
     elif kind == "gaps":
         for ex, out in gap_files(project):
             if file and out != file:
@@ -1035,6 +1043,18 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
         elif not replaced and not 4 <= len(tasks) <= 30:
             bad.append(f"{len(tasks)} tasks; expected between 6 and 20")
         covered = " ".join(t.check for t in tasks)
+        if not replaced and tasks and any("pytest" in t.check for t in tasks):
+            if not proj.get("regress"):
+                bad.append('[project] needs `regress = "./build.sh && uv run pytest -q -x"` (the whole suite; the '
+                           "runner runs it once after a task's own check has passed)")
+            earlier: set[str] = set()
+            for t in tasks:
+                refs = re.findall(r"tests/[\w./-]+\.py", t.check)
+                again = [r for r in refs if r in earlier]
+                if again and len(refs) > 1 and " -k " not in t.check:
+                    bad.append(f"task {t.id}: its check repeats {', '.join(again[:3])}, which an earlier task's check "
+                               "runs; a check runs only its own stage's test file, `regress` runs the rest")
+                earlier.update(refs)
         for t in tasks:
             for ref in re.findall(r"tests/[\w./-]+\.py", t.check):
                 if not (project / ref).exists():

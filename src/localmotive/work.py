@@ -154,6 +154,19 @@ def _git(project: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=project, capture_output=True)
 
 
+_PRUNE = """Below are the notes that work sessions on one software project left for the sessions after
+them. They have grown too long to hand to a session. Rewrite them as the notes a new session needs,
+in at most 1200 words, as Markdown bullets under a few headings.
+
+Keep: how to build, run and test; pitfalls and what fixes them; decisions and their reasons; limits
+of the machine or the tools; measured numbers that later work depends on. Keep commands, file names,
+identifiers and numbers exactly as written. Where a later note corrects an earlier one, keep only the
+correction.
+
+Leave out: the story of how each task went, what was done and is now simply in the code, repeated
+statements, and anything about a single attempt. Add nothing that is not in the notes. Answer with
+the rewritten notes only."""
+
 _PYTEST = r"(?<![\w./-])pytest(?![\w-])"
 
 
@@ -723,6 +736,26 @@ class _Run:
         return ("You changed existing tests (" + ", ".join(names[:8]) + "). Reviewers did not find that justified, "
                 "and the tests were put back: " + why[:600] + "\nTests are the contract. Make the program satisfy "
                 "them; if a test truly cannot be passed by any correct program, say exactly why in your last message.")
+
+    def prune_notes(self, limit: int = 16_000) -> bool:
+        """The notes only grow, and past `limit` a session would get just their recent end - without the
+        early facts (how to build, what failed and why), which age least. Between tasks a model rewrites
+        them to what a later session needs; everything it leaves out stays in notes-archive.md."""
+        f = self.state / "notes.md"
+        text = f.read_text(errors="replace") if f.exists() else ""
+        if len(text) <= limit:
+            return False
+        reply = ask_model("coder", _PRUNE, text[-120_000:], max_tokens=6000).strip()
+        # A reply that is not a shorter set of notes (empty, cut off, a refusal, a copy) changes nothing.
+        if not 1500 <= len(reply) <= limit * 0.75 or not re.search(r"^\s*[-#]", reply, re.M):
+            self.log(f"notes not condensed: the rewrite was unusable ({len(reply)} characters)")
+            return False
+        with (self.state / "notes-archive.md").open("a") as arch:
+            arch.write(f"\n<!-- notes as they were on {time.strftime('%Y-%m-%d %H:%M')} -->\n{text}")
+        f.write_text("<!-- Condensed by the runner. The full earlier notes are in .localmotive/notes-archive.md: "
+                     "grep there. -->\n" + reply + "\n")
+        self.log(f"notes condensed from {len(text)} to {len(reply)} characters (the rest is in notes-archive.md)")
+        return True
 
     def notes_since(self, task: Task) -> str:
         """What was appended to the notes since the task began (the notes only grow). Kept as a length
@@ -1440,6 +1473,7 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         (run.state / f"base-{task.id}.txt").unlink(missing_ok=True)
         (run.state / f"base-{task.id}.notes").unlink(missing_ok=True)
         (run.state / f"rejected-{task.id}.txt").unlink(missing_ok=True)
+        run.prune_notes()
         for rep in compile_project(root, min_count=int(proj.get("script_min_count", 3))):
             log(f"[scripts] {rep['name']}: {'registered' if rep['registered'] else 'rejected'} "
                 f"({rep['note']}; seen {rep['seen']}x) {rep['commands']}")
