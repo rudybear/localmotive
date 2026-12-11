@@ -543,6 +543,32 @@ def test_only_what_two_reviewers_confirm_becomes_a_probe_and_a_request(tmp_path,
     assert challenge(proj, [("forms", "localmotive/alt1")], log=lambda _l: None, pi_bin=agent) == []   # known already
 
 
+def test_a_found_probe_that_still_fails_after_the_repair_is_judged_again(tmp_path, monkeypatch):
+    from localmotive.challenge import recheck
+    import json
+    import localmotive.work as work
+    from localmotive.work import load_probes
+    proj = tmp_path / "p"
+    (proj / ".localmotive").mkdir(parents=True)
+    (proj / "GOAL.md").write_text("say prints hi; headers are lower case")
+    block = '\n# Found by `localmotive challenge` and confirmed by two reviewers: %s\n[[probe]]\nid = "found-%s"\nrun = \'\'\'false\'\'\'\n'
+    (proj / "probes.toml").write_text('[[probe]]\nid = "own"\nrun = "true"\n' + block % ("a count over nothing must be 0", "count")
+                                      + block % ("headers must be lower case", "case"))
+    seen = []
+
+    def ask(role, system, text, schema=None, max_tokens=0, fallback=True, timeout_s=None):
+        seen.append(text)
+        return json.dumps({"why": "the header case is not its claim", "verdict": "command"})
+    monkeypatch.setattr(work, "ask_model", ask)
+    monkeypatch.setenv("LOCALMOTIVE_REVIEWERS", "review,alt1")
+    gone = recheck(proj, [{"id": "found-count", "ok": False, "why": "got: count\nwant: COUNT"}], log=lambda _l: None)
+    assert gone == {"found-count"} and "headers must be lower case" in seen[0] and "Since then" in seen[0]
+    assert [p["id"] for p in load_probes(proj)] == ["own", "found-case"]
+    assert "found-count" in (proj / ".localmotive/probes-dropped.toml").read_text()
+    monkeypatch.setattr(work, "ask_model", lambda *a, **k: json.dumps({"why": "w", "verdict": "program"}))
+    assert recheck(proj, [{"id": "found-case", "ok": False, "why": "got: A"}], log=lambda _l: None) == set()
+
+
 def test_long_notes_are_condensed_between_tasks_and_the_rest_is_kept(tmp_path, monkeypatch):
     import localmotive.work as work
     run, logs = _project(tmp_path, "true")

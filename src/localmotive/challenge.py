@@ -43,7 +43,9 @@ Your ground: {focus}
 How to work:
 - Read GOAL.md, build the program the way the project does, and use it. Try things; read the source
   only to find where it is likely to be weak.
-- For every defect you can reproduce, add an entry to `{out}`:
+- Before anything else create `{out}` with the one line `tried = ""`. The moment you can reproduce a
+  defect, add its entry to the file and go on; do not collect findings for the end. A session that
+  runs out of room with nothing in the file has found nothing. An entry looks like this:
 
   [[challenge]]
   id = "short-name"
@@ -57,11 +59,15 @@ How to work:
 - The value `run` compares against must not come from the program. Compute it in the command from
   the same input with python3, awk or sort, or write it as a constant that follows from the goal's
   words. On a mismatch the command prints both: `echo "got: $got"; echo "want: $want"`.
+- Compare only what the claim is about. A command about a wrong number must not also fail over the
+  letter case of a header or the wording of a message that the goal leaves open: cut those away
+  before comparing.
+- Read large source files in parts, with grep; do not read a whole file of thousands of lines.
 - Hand in only what fails now, at most 8 entries, the most serious first. No entry for a feature
   the goal does not ask for and that is not a plain combination or form of what it asks for. No
   entry that depends on timing so tight that it sometimes passes.
-- If you find nothing, write the file with one line: `tried = "..."` saying in 300 characters or
-  more what you tried.
+- At the end set `tried = "..."` to 300 characters or more on what you tried; it is required when
+  the file has no entry.
 {others}- Change no file of the project. `{out}` is the only file you write; keep scratch files in /tmp.
 """
 
@@ -151,11 +157,11 @@ def _judges() -> list[str]:
     return list(dict.fromkeys(roles + ["coder"]))
 
 
-def judge(goal: str, item: dict, output: str, log=print) -> tuple[bool, str]:
+def judge(goal: str, item: dict, output: str, log=print, since: str = "") -> tuple[bool, str]:
     """Two reviewers must both find the program at fault. A reviewer that does not answer is replaced
     by the next; with fewer than two answers nothing is confirmed."""
     text = (f"# The owner's goal\n\n{goal[:24000]}\n\n# The tester's claim\n\n{item['claim']}\n\n# The command "
-            f"(exit 0 = the program is right)\n\n{item['run']}\n\n# What it printed when it failed\n\n{output[-2500:]}")
+            f"(exit 0 = the program is right)\n\n{item['run']}\n\n# What it printed when it failed\n\n{output[-2500:]}{since}")
     def ask(role: str):
         reply = work.ask_model(role, _JUDGE, text, schema=_SCHEMA, max_tokens=2000, fallback=False)
         try:
@@ -212,10 +218,14 @@ def challenge(project: Path, hunters: list[tuple[str, str]] | None = None, log=p
             if code == 0:
                 break
             log(f"[challenge] the `{focus}` hunt by {who} gave no usable file")
+        # A hunter that ran out of room before its file passed the check may still have written findings.
+        # Each is run twice and judged below, so whatever is well formed is taken.
         try:
-            items, _ = load_hunt(project / _hunt_file(focus)) if code == 0 else ([], "")
+            items, _ = load_hunt(project / _hunt_file(focus))
         except ValueError:
             items = []
+        items = [c for c in items if isinstance(c, dict) and re.fullmatch(r"[a-z0-9][a-z0-9-]{2,40}", str(c.get("id", "")))
+                 and len(str(c.get("claim", ""))) >= 40 and str(c.get("run", "")).strip()]
         log(f"[challenge] `{focus}` ({who}): {len(items)} failing command(s) handed in")
         known = {h["id"].split("-", 1)[1] for h in handed} | {" ".join(h["run"].split()) for h in handed}
         handed += [dict(c, id=f"{focus}-{c['id']}") for c in items[:8]
@@ -251,3 +261,57 @@ def challenge(project: Path, hunters: list[tuple[str, str]] | None = None, log=p
     log(f"[challenge] {len(found)} of {len(handed)} confirmed; added to probes.toml as found-*; "
         f"change request in {request}")
     return found
+
+
+def _blocks(text: str) -> dict[str, tuple[int, int, str]]:
+    """The found-* probes of a probes.toml: id -> (first line, line after the last, claim)."""
+    lines = text.split("\n")
+    heads = [i for i, ln in enumerate(lines) if ln.strip() == "[[probe]]"]
+    starts = [i - 1 if i and lines[i - 1].startswith("# Found by") else i for i in heads]
+    out = {}
+    for n, i in enumerate(heads):
+        end = starts[n + 1] if n + 1 < len(heads) else len(lines)
+        m = re.search(r'^id = "(found-[^"]+)"', "\n".join(lines[i:end]), re.M)
+        if m:
+            claim = lines[starts[n]].split("reviewers:", 1)[-1].strip() if starts[n] != i else ""
+            out[m.group(1)] = (starts[n], end, claim)
+    return out
+
+
+def recheck(project: Path, failed: list[dict], log=print) -> set[str]:
+    """After a repair, found-* probes that still fail are judged again, now with the other confirmed
+    defects beside them. Two findings can ask for opposite things in a detail neither is about (one
+    command compared a header in the letter case the other finding had declared wrong); such a probe
+    could never pass. A probe the reviewers no longer hold against the program is moved out of
+    probes.toml into .localmotive/probes-dropped.toml. Returns the ids dropped."""
+    f = project / "probes.toml"
+    goal = (project / "GOAL.md").read_text(errors="replace") if (project / "GOAL.md").exists() else ""
+    if not f.exists() or not goal.strip():
+        return set()
+    text = f.read_text()
+    blocks, runs = _blocks(text), {p["id"]: p.get("run", "") for p in work.load_probes(project)}
+    gone: set[str] = set()
+    for r in failed:
+        pid = r["id"]
+        if pid not in blocks or not blocks[pid][2] or not runs.get(pid):
+            continue
+        others = "\n".join(f"- {c}" for i, (_, _, c) in blocks.items() if i != pid and c)
+        since = ("\n\n# Since then\n\nThe program was repaired for this and for the other confirmed defects below, "
+                 "and the command still fails with the output above. Answer verdict=program only when the "
+                 "program still does not do what this claim is about. When the command now fails over "
+                 "something else - a detail its claim is not about, or one that another confirmed defect "
+                 "required the program to change - the command is at fault.\n\n" + others)
+        sure, why = judge(goal, {"id": pid, "claim": blocks[pid][2], "run": runs[pid]}, r["why"], log, since)
+        if not sure:
+            gone.add(pid)
+            log(f"[challenge] `{pid}` still fails after the repair and the reviewers no longer hold it against "
+                f"the program ({why[:200]}); moved to .localmotive/probes-dropped.toml")
+    if gone:
+        lines, keep, dropped = text.split("\n"), [], []
+        cut = sorted((blocks[i][0], blocks[i][1]) for i in gone)
+        for n, ln in enumerate(lines):
+            (dropped if any(a <= n < b for a, b in cut) else keep).append(ln)
+        f.write_text("\n".join(keep).rstrip("\n") + "\n")
+        with (project / ".localmotive" / "probes-dropped.toml").open("a") as out:
+            out.write("\n".join(dropped).rstrip("\n") + "\n\n")
+    return gone

@@ -1587,6 +1587,18 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
     if not only and any(not t.free_tests for t in run.tasks):
         results = run.final_probes()
         bad = [r for r in results if r["ok"] is False]
+        if any(r["id"].startswith("found-") for r in bad):
+            from .challenge import recheck              # found by the hunters, and possibly at odds with each other
+            gone = recheck(root, [r for r in bad if r["id"].startswith("found-")], log)
+            if gone:
+                _git(root, "add", "--", "probes.toml")
+                _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost", "commit", "-q",
+                     "-m", "probes: dropped " + ", ".join(sorted(gone)), "--", "probes.toml")
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+                if head:
+                    (run.state / "owner-ref").write_text(head)
+                results = [r for r in results if r["id"] not in gone]
+                bad = [r for r in bad if r["id"] not in gone]
         for r in results:
             log(f"[probe {r['id']}] " + ("ok" if r["ok"] else "could not be judged: " + r["why"] if r["ok"] is None
                                          else "FAILED: " + r["why"][:600]))
