@@ -92,6 +92,7 @@ class Task:
     context: list | None = None       # files attached to this task instead of the project's list
     only: list | None = None          # the only paths this task may change (git pathspecs); others are put back
     audit: bool = False               # audit this task although it may change tests (test repair tasks)
+    parallel: bool = False            # independent of its neighbours with this mark: they are built side by side
 
 
 def _ext_path() -> str:
@@ -201,7 +202,7 @@ def load_plan(path: Path) -> tuple[Path, dict, list[Task]]:
         tasks.append(Task(str(t["id"]), t["prompt"].strip(), check, int(t.get("attempts", proj.get("attempts", 3))),
                           float(t.get("timeout_s", proj.get("timeout_s", 1800))), t.get("critique"),
                           bool(t.get("free_tests", False)), t.get("context"), t.get("only"),
-                          bool(t.get("audit", False))))
+                          bool(t.get("audit", False)), bool(t.get("parallel", False))))
     if len({t.id for t in tasks}) != len(tasks):
         raise ValueError("task ids must be unique")
     return root, proj, tasks
@@ -539,7 +540,7 @@ class _Run:
         self.path, self.log = path, log
         self.root, self.proj, self.tasks = load_plan(path)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.pi = pi_bin or shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi")
+        self.pi = pi_bin or os.environ.get("LOCALMOTIVE_PI") or shutil.which("pi") or str(Path.home() / ".npm-global/bin/pi")
         self.state = self.root / ".localmotive"
         self.state.mkdir(exist_ok=True)
         self.base_print = ""
@@ -1386,9 +1387,87 @@ def _own_display(proj: dict, log):
     return got[0]
 
 
+def _lanes(proj: dict) -> int:
+    try:
+        return max(1, int(proj.get("lanes", os.environ.get("LOCALMOTIVE_LANES", "3"))))
+    except ValueError:
+        return 1
+
+
+def _run_group(run: "_Run", path: Path, group: list[Task], log) -> None:
+    """Tasks that do not depend on one another (the test files of different stages), each built by a
+    runner of its own in a copy of the project, as many at once as the main model's host serves well.
+    Racing spends those slots on one task done several times over and was measured to save no time;
+    here each slot does different work. A task whose copy fails, or whose change does not apply
+    beside the others', is simply left for the ordinary loop, which then builds it in the project."""
+    root = run.root
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost", "commit", "-q", "-m",
+         "before tasks built side by side")
+    start = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+    if not start or not shutil.which("rsync"):
+        return
+    skip = [f"--exclude={x}" for x in (".localmotive/race", ".localmotive/lanes", ".localmotive/out",
+                                       ".localmotive/trace.jsonl", ".localmotive/work.jsonl",
+                                       *run.proj.get("race_exclude", ["build", ".venv", "target", "__pycache__"]))]
+    notes = run.state / "notes.md"
+    had = len(notes.read_text(errors="replace")) if notes.exists() else 0
+    exe = str(Path(sys.executable).parent / "localmotive")
+    rel = path.resolve().relative_to(root)
+
+    def lap(task: Task) -> tuple[Task, Path, int, float]:
+        lane = run.state / "lanes" / task.id
+        lane.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["rsync", "-a", "--delete", *skip, f"{root}/", f"{lane}/"], check=False)
+        began = time.monotonic()
+        env = dict(os.environ, LOCALMOTIVE_LANES="1", LOCALMOTIVE_PI=run.pi)
+        if env.get("LOCALMOTIVE_REAL_DISPLAY"):                 # the lane opens a display of its own
+            env["DISPLAY"] = env.pop("LOCALMOTIVE_REAL_DISPLAY")
+        with (lane / ".localmotive" / "lane.log").open("w") as out:
+            code = subprocess.run([exe, "work", str(lane / rel), "--only", task.id], stdout=out,
+                                  stderr=subprocess.STDOUT, env=env).returncode
+        return task, lane, code, time.monotonic() - began
+
+    log(f"building side by side, {min(_lanes(run.proj), len(group))} at a time: {', '.join(t.id for t in group)}")
+    with concurrent.futures.ThreadPoolExecutor(_lanes(run.proj)) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(lap, t) for t in group]):
+            task, lane, code, took = fut.result()
+            rows = [json.loads(x) for x in (lane / ".localmotive" / "work.jsonl").read_text().splitlines()] \
+                if (lane / ".localmotive" / "work.jsonl").exists() else []
+            rows = [r for r in rows if r.get("task") == task.id]
+            if code or not rows or not rows[-1].get("ok"):
+                log(f"[{task.id}] not done in its copy ({took:.0f}s); it will be built in the project")
+                continue
+            diff = subprocess.run(["git", "diff", "--binary", start, "HEAD", "--", ".", ":!.localmotive"],
+                                  cwd=lane, capture_output=True).stdout
+            if diff.strip():
+                put = subprocess.run(["git", "apply", "--3way", "--index", "-"], cwd=root, input=diff, capture_output=True)
+                if put.returncode:
+                    subprocess.run(["git", "reset", "-q", "--hard", "HEAD"], cwd=root, capture_output=True)
+                    log(f"[{task.id}] its change does not fit beside the others'; it will be built in the project")
+                    continue
+            _git(root, "-c", "user.name=localmotive", "-c", "user.email=localmotive@localhost", "commit", "-q",
+                 "--allow-empty", "-m", f"{task.id}: done by {rows[-1].get('model', run.model)} in "
+                 f"{rows[-1].get('attempts', 1)} attempt(s), beside other tasks")
+            with run.journal.open("a") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            trace = lane / ".localmotive" / "trace.jsonl"
+            if trace.exists():
+                with (run.state / "trace.jsonl").open("ab") as f:
+                    f.write(trace.read_bytes())
+            mine = lane / ".localmotive" / "notes.md"
+            more = mine.read_text(errors="replace")[had:] if mine.exists() else ""
+            if more.strip():
+                with notes.open("a") as f:
+                    f.write(more if more.startswith("\n") else "\n" + more)
+            log(f"[{task.id}] done in {rows[-1].get('seconds', took):.0f}s beside other tasks, "
+                f"{rows[-1].get('attempts', 1)} attempt(s)")
+
+
 def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) -> int:
     root, proj = run.root, run.proj
     i = 0
+    tried_beside: set[str] = set()
     while i < len(run.tasks):
         task = run.tasks[i]
         i += 1
@@ -1398,6 +1477,19 @@ def _run_tasks(run: "_Run", path: Path, only: str | None, recover: bool, log) ->
         if any(r["task"] == task.id and r.get("ok") for r in rows) and not only:
             log(f"[{task.id}] already done")
             continue
+        if task.parallel and not only and _lanes(proj) > 1 and task.id not in tried_beside:
+            done = {r["task"] for r in rows if r.get("ok")}
+            group = []
+            for t in run.tasks[i - 1:]:
+                if not t.parallel:
+                    break
+                if t.id not in done:
+                    group.append(t)
+            tried_beside.update(t.id for t in group)
+            if len(group) > 1:
+                _run_group(run, path, group, log)
+                i -= 1                  # what is done is skipped as done; the rest is built here, in order
+                continue
         _, offset = _tokens_since(root, 0)
         t0 = time.monotonic()
         run.last_winner = run.model

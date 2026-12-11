@@ -394,8 +394,8 @@ def _files_note(project: Path) -> str:
 
 
 def _task(tid: str, check: str, prompt: str, critique: tuple[list[str], str] | None = None,
-          only: list[str] | None = None, stages: list[int] | None = None) -> str:
-    t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\n"
+          only: list[str] | None = None, stages: list[int] | None = None, parallel: bool = False) -> str:
+    t = f"[[task]]\nid = \"{tid}\"\nfree_tests = true\ncheck = \"{check}\"\n" + ("parallel = true\n" if parallel else "")
     if only:
         t += "only = [" + ", ".join(f'"{o}"' for o in only) + "]\n"
     t += f"prompt = \'\'\'\n{prompt}\n\'\'\'\n"
@@ -428,7 +428,7 @@ def write_tests_plan(project: Path, model: str = "localmotive/coder") -> Path:
              _task("tests-helpers", "localmotive verify helpers --dir .", _HELPERS)]
     for num, labels in criteria_by_stage(spec).items():
         parts.append(_task(f"tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
-                           _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + _samples_note(project)))
+                           _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + _samples_note(project), parallel=True))
     parts += [_task("tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
                     (["SPEC.md", "tests/*.py"], _TESTS_REVIEW_ASK)),
               _task("plan", "localmotive verify plan --dir .", _PLAN)]
@@ -677,7 +677,7 @@ def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
     for num, labels in criteria_by_stage(spec).items():
         if num > ch["last_stage"]:
             parts.append(_task(f"c{n}-tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
-                               _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + extra))
+                               _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + extra, parallel=True))
     new_files = [f"tests/test_{num:02d}_*.py" for num in stage_numbers(spec) if num > ch["last_stage"]]
     parts += [_task(f"c{n}-tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
                     (["SPEC.md", *new_files, "tests/helpers.py"], _TESTS_REVIEW_ASK),

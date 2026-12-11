@@ -555,3 +555,33 @@ def test_long_notes_are_condensed_between_tasks_and_the_rest_is_kept(tmp_path, m
     assert run.prune_notes(limit=5000) is True
     assert len(notes.read_text()) < 3200 and "notes-archive.md" in notes.read_text()
     assert (run.state / "notes-archive.md").read_text().count("build with make") == 400
+
+
+def test_independent_tasks_are_built_side_by_side_and_a_clash_is_built_in_the_project(tmp_path, monkeypatch):
+    import subprocess, time
+    from localmotive.work import run_plan
+    proj = tmp_path / "p"
+    proj.mkdir()
+    # Each session writes its own file and appends a line to a shared one; b and c append at the same
+    # place, so one of them cannot be applied beside the other and is built again in the project.
+    agent = _agent(tmp_path, "import re, time\nn = re.search(r'make (\\w)', sys.argv[-1]).group(1)\n"
+                             "time.sleep(1)\npathlib.Path(n + '.txt').write_text(n)\n"
+                             "if n in 'bc':\n    f = pathlib.Path('shared.txt'); f.write_text(f.read_text() + n + '\\n')\n")
+    task = '[[task]]\nid = "%s"\nfree_tests = true\nparallel = true\ncheck = "test -f %s.txt"\nprompt = "make %s"\n'
+    (proj / "plan.toml").write_text('[project]\ndir = "."\nattempts = 1\nextra_rounds = 0\nrecover = false\nlanes = 3\n\n'
+                                    + "\n".join(task % (x, x, x) for x in "abc")
+                                    + '\n[[task]]\nid = "z"\nfree_tests = true\ncheck = "test -f c.txt"\nprompt = "make z"\n')
+    (proj / "shared.txt").write_text("top\n")
+    (proj / ".gitignore").write_text(".localmotive/*\n")
+    for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "plan"]):
+        subprocess.run(["git", *cmd], cwd=proj, check=True)
+    monkeypatch.setenv("LOCALMOTIVE_PI", agent)
+    logs = []
+    assert run_plan(proj / "plan.toml", pi_bin=agent, log=logs.append) == 0
+    assert all((proj / f"{x}.txt").exists() for x in "abcz")
+    assert sorted((proj / "shared.txt").read_text().split()) == ["b", "c", "top"]
+    text = "\n".join(logs)
+    assert "building side by side" in text and text.count("beside other tasks") == 2
+    assert "does not fit beside" in text
+    done = subprocess.run(["git", "log", "--format=%s"], cwd=proj, capture_output=True, text=True).stdout
+    assert all(f"{x}: done by" in done for x in "abcz")

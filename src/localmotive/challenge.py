@@ -5,6 +5,7 @@ reviewers, reading the goal, agree that the program is wrong and not the command
 (which every later build must pass) and the text of a change request."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -155,16 +156,25 @@ def judge(goal: str, item: dict, output: str, log=print) -> tuple[bool, str]:
     by the next; with fewer than two answers nothing is confirmed."""
     text = (f"# The owner's goal\n\n{goal[:24000]}\n\n# The tester's claim\n\n{item['claim']}\n\n# The command "
             f"(exit 0 = the program is right)\n\n{item['run']}\n\n# What it printed when it failed\n\n{output[-2500:]}")
-    votes = []
-    for role in _judges():
+    def ask(role: str):
         reply = work.ask_model(role, _JUDGE, text, schema=_SCHEMA, max_tokens=2000, fallback=False)
         try:
             ans = json.loads(reply)
-            votes.append((role, ans["verdict"], str(ans.get("why", ""))))
+            return role, ans["verdict"], str(ans.get("why", ""))
         except (ValueError, KeyError, TypeError):
-            continue
-        if votes[-1][1] != "program" or len(votes) == 2:
+            return None
+
+    # The first two reviewers are asked at once (they are different machines); a reviewer that does
+    # not answer is replaced by the next, one at a time.
+    roles = _judges()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        votes = [v for v in pool.map(ask, roles[:2]) if v]
+    for role in roles[2:]:
+        if len(votes) >= 2 or any(v[1] != "program" for v in votes):
             break
+        got = ask(role)
+        if got:
+            votes.append(got)
     for role, verdict, why in votes:
         log(f"[challenge {item['id']}] {role}: {verdict} - {why[:200]}")
     if len(votes) < 2:
