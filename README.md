@@ -140,6 +140,38 @@ uv run localmotive work plan.toml --report   # time, model calls and tokens per 
 Write the checks yourself (or with a stronger model). A local model marking its own work is
 not a check.
 
+## From a goal to a program
+
+`localmotive work` carries out a plan you wrote. `localmotive plan` has the fleet write the plan
+too: you describe the program in a text file and the local models write the specification, the
+tests, the plan and the code, each step reviewed by another model.
+
+You need the gateway running (Quick start), `pi` installed (above), `git`, and a fleet with at
+least a `coder` role. A `review` role on a second machine, or a second model, is strongly advised:
+a model that reviews its own work finds little.
+
+```bash
+cat > goal.txt <<'EOF'
+wc2: a command-line program in Python 3 (standard library only, one file wc2.py).
+- `python3 wc2.py FILE...` prints lines, words and bytes per file, and a total for several files.
+- A file that does not exist is an error on stderr and exit code 1; the other files are still counted.
+- `samples/poem.txt` is a real file to try it on.
+EOF
+uv run localmotive plan goal.txt --dir ~/projects/wc2 --build
+```
+
+Say in the goal what the program is called, what it is written in, each command with its exact
+output, and what counts as an error. If you have real inputs, put them in `samples/` of the
+project directory beforehand, and commands that must work on them in `probes.toml` (next section).
+
+A later change goes the same way: `uv run localmotive plan change.txt --dir ~/projects/wc2 --extend --build`.
+
+All the instructions the models are given are in this repository (`src/localmotive/planner.py`,
+`work.py`, `challenge.py`); nothing but your `fleet.toml` and your goal lives outside it. A run
+takes from half an hour to several hours, so start it where it survives your terminal
+(`tmux`, `systemd-run --user`). Useful settings: `LOCALMOTIVE_REVIEWERS` (roles asked to review,
+default `review`), `LOCALMOTIVE_CONTEXT` (the coder's context in tokens).
+
 ## Checking that the result is real
 
 Tests written by the same models that write the code can pass while the program does not work.
