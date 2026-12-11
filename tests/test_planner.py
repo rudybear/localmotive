@@ -198,3 +198,45 @@ def test_change_request_plans_only_new_stages(tmp_path):
     assert verify("spec", tmp_path) == []
     ids = [t.id for t in load_plan(write_change_tests(tmp_path))[2]]
     assert ids == ["c2-tests-s7", "c2-tests-s8", "c2-tests-review", "c2-plan"]
+
+
+def test_a_small_change_is_one_stage_with_three_planning_sessions_and_a_written_plan(tmp_path, monkeypatch):
+    import json
+    import localmotive.work as work
+    from localmotive.planner import (change_is_quick, write_change, write_change_tests, write_quick_plan)
+    (tmp_path / ".localmotive").mkdir()
+    (tmp_path / "tests").mkdir()
+    spec = "\n".join(["## Overview", "x" * 3000, "## Build", "setup.sh build.sh", "## Interface", "## Behaviour",
+                      "## Acceptance criteria"] + [f"- AC-{i} [S{(i - 1) // 2 + 1}] — old {i}" for i in range(1, 13)]
+                     + ["## Build stages"] + [f"- S{k} — t{k}: adds" for k in range(1, 7)] + ["", "## Out of scope", "- pbr"])
+    (tmp_path / "SPEC.md").write_text(spec)
+    (tmp_path / "GOAL.md").write_text("A viewer.\n")
+    (tmp_path / "plan.toml").write_text('[project]\ndir = "."\ncontext = ["SPEC.md"]\n\n[[task]]\nid = "s6"\ncheck = "true"\nprompt = "old"\n')
+    goal = tmp_path / "change.txt"
+    goal.write_text("COUNT over no rows must print 0, it's '''empty''' now.")
+    asked = []
+    monkeypatch.setattr(work, "ask_model", lambda role, system, text, **k: asked.append(text) or json.dumps({"why": "w", "small": True}))
+    assert change_is_quick(tmp_path, goal) is True and "- S6 — t6" in asked[0] and "COUNT over no rows" in asked[0]
+    monkeypatch.setattr(work, "ask_model", lambda *a, **k: "")
+    assert change_is_quick(tmp_path, goal) is False                    # nobody answered: planned in full
+    assert change_is_quick(tmp_path, goal, True) is True
+    first = write_change(tmp_path, goal, quick=True)
+    assert [t.id for t in load_plan(first)[2]] == ["c2-spec-s7"]
+    now = (tmp_path / "SPEC.md").read_text()
+    assert "- S6 — t6: adds\n- S7 — Change request 2:" in now and now.rstrip().endswith("- pbr")
+    assert change_is_quick(tmp_path, goal, False) is True              # begun the short way, resumed the short way
+    assert write_change(tmp_path, goal) == first and (tmp_path / "SPEC.md").read_text() == now
+    (tmp_path / "SPEC.md").write_text(now.replace("## Acceptance criteria", "### S7 — count\n## Acceptance criteria").replace(
+        "## Build stages", "\n".join(f"- AC-{i} [S7] — new {i}" for i in range(13, 17)) + "\n## Build stages"))
+    assert verify("spec-stage", tmp_path, stage=7) == [] and verify("spec", tmp_path) == []
+    (tmp_path / "tests" / "test_07_count.py").write_text("def test_a():\n    '''AC-13 AC-14 AC-15 AC-16'''\n")
+    tasks = load_plan(write_change_tests(tmp_path))[2]
+    assert [t.id for t in tasks] == ["c2-tests-s7", "c2-review"]
+    assert tasks[1].critique["stages"] == [7] and "tests/test_07_*.py" in tasks[1].critique["files"]
+    root, proj, built = load_plan(write_quick_plan(tmp_path))
+    assert [t.id for t in built] == ["c2-s7-change"] and proj["context"] == ["SPEC.md"]
+    assert built[0].check.endswith("-q -x tests/test_07_count.py") and built[0].check.startswith("./build.sh && ") and proj["regress"]
+    assert "'''empty'''" in built[0].prompt and "AC-13, AC-14" in built[0].prompt and not built[0].free_tests
+    assert verify("plan", tmp_path) == []
+    before = (tmp_path / "plan.toml").read_text()
+    assert write_quick_plan(tmp_path).read_text() == before            # resumed: left as it is

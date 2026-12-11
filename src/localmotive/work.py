@@ -511,11 +511,20 @@ def _critique(root: Path, task: Task, log) -> str:
                                if x.strip()]
     # Two reviewers read; roles listed after the second stand in for one that does not answer.
     roles, spare = roles[:2], roles[2:]
+    lock = threading.Lock()
+
+    def one(role: str) -> str:
+        # The reviewers are thinking models: with the default budget both spent it on thought and were
+        # asked a second time (measured: 89 s + 141 s for one review). A stand-in is asked as soon as
+        # its reviewer fails, beside the other reviewer, not after it.
+        while True:
+            reply = ask_model(role, ask, text, fallback=False, max_tokens=9000).strip()
+            with lock:
+                if reply or not spare:
+                    return reply
+                role = spare.pop(0)
     with concurrent.futures.ThreadPoolExecutor(len(roles)) as pool:
-        replies = list(pool.map(lambda r: ask_model(r, ask, text, fallback=False).strip(), roles))
-    for n, r in enumerate(replies):
-        while not r and spare:
-            r = replies[n] = ask_model(spare.pop(0), ask, text, fallback=False).strip()
+        replies = list(pool.map(one, roles))
     notes = [f"--- reviewer {n} ---\n{r[:int(9000 / len(roles))]}" for n, r in enumerate(replies, 1) if r]
     log(f"[{task.id}] {len(notes)} of {len(roles)} reviewers answered")
     return "\n\n".join(notes)

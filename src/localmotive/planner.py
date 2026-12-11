@@ -11,6 +11,7 @@ import os
 import re
 import time
 import shutil
+import tomllib
 import subprocess
 from pathlib import Path
 
@@ -549,23 +550,164 @@ and its own task text, so the text must stand on its own.
 - Verify with `localmotive verify plan --dir .` before you stop."""
 
 
+# --- the short way for a small change ------------------------------------------------------------
+# A change went through nine planning sessions (expectations and their review, feasibility, stages,
+# specification and its review, tests and their review, the plan) whatever its size: on three real
+# repairs that was 33 to 41 minutes of planning for 10 to 19 minutes of coding. A change that is one
+# stage with nothing to try out first needs none of the sizing steps: it gets its specification, its
+# tests, one review of both, and a build plan of one task that is written here, not by a session.
+
+_SMALL = """A program exists and its owner asks for a change to it. Decide how the change is planned.
+Answer small=true when one programmer would make it in one sitting: repairs of named defects, or
+one feature of up to a few hundred new lines that builds on what the program already has, with
+nothing that must first be tried out on this machine (no new library, file format, protocol or
+technique). Answer small=false when it has several parts that are each a few hundred lines, needs
+a new dependency, or needs an experiment before it can be specified. In doubt, small=false."""
+
+_Q_SPEC = """You are the architect of an existing, working program that is being changed: the section
+`## Change request {n}` at the end of GOAL.md is what the owner asks. The change is small, so it is
+one build stage, S{num}, which `## Build stages` of SPEC.md already lists. In this session you
+specify it in SPEC.md, so that later sessions, which will not see this conversation, can write its
+tests and its code. Run no experiments and write no programs; read the source only where you must
+know what the program does now, with grep, not whole files.
+
+- Take the request at full strength: every point the owner names is delivered. Where a point is
+  one instance of a wider gap (a form that is refused in one place is usually refused in others),
+  specify the gap closed. Add no feature, safeguard or option the request does not ask for.
+- Write first. Your first tool calls are the edits to SPEC.md, in several edits rather than one
+  huge one. If `.localmotive/handoff.md` describes text that was planned but not written, write
+  that text now.
+- In `## Build stages`, reword the line of S{num} so that it says what the stage adds (keep the
+  form `- S{num} — title: ...`). Leave the other stages as they are.
+- Add a subsection `### S{num} — title` at the end of `## Behaviour` (and extend `## Interface`
+  for any new option, file or report field). Be precise enough that two engineers would produce
+  the same output: formulas, conventions, defaults, edge cases, exact messages and exit codes.
+- Add acceptance criteria at the end of `## Acceptance criteria`, numbered after the highest
+  AC number now in SPEC.md and written as `- AC-n [S{num}] — text`: at least one for each point
+  of the request and at least four in all, at most ten. A criterion states one observable result
+  in one or two sentences, with a concrete small input and the exact output; it is not a test
+  script, and two criteria that the same observation settles are one criterion.
+- If the change alters the expected result of an existing criterion, delete that criterion, write
+  the new expectation as one of this stage's criteria, and write `AC-n (replaced by AC-m)` in the
+  new subsection. Leave all other criteria word for word.
+- Expected values must be ones you can derive by hand from the text.
+- In `## Out of scope`, remove whatever the request now asks for.
+- Run `localmotive verify spec-stage --dir . --stage {num}` before you stop."""
+
+_Q_REVIEW_ASK = """You are reviewing a small change to an existing program before any code is changed. The
+owner's request is the last `## Change request` section of GOAL.md. You are given the specification
+of the one new build stage and its acceptance tests. List concrete problems, most serious first, at
+most 12, numbered. In the specification: points of the request that are missing, weakened or
+replaced by something easier; behaviour left so open that a test could not be written from the
+text; earlier acceptance criteria that the new behaviour contradicts but that are still there. In
+the tests: an expected value that contradicts the specification or is miscalculated (redo the
+arithmetic); a test that could pass without the change being made; a test that depends on something
+the specification does not define or that asserts something incidental (the letter case or wording
+of output the specification leaves open); a new criterion with no test. Quote the passage or name
+the test function for each point and say what is correct. If nothing is seriously wrong, say so in
+one line; do not invent points."""
+
+_Q_REVISE = """Revise the specification of build stage S{num} in SPEC.md and its acceptance tests in
+`tests/test_{num:02d}_*.py`. Reviewers read both against the owner's request (the last
+`## Change request` section of GOAL.md); their notes are below. For each point that holds, correct
+the passage or the test (redo the calculation yourself and show it in a comment); leave what the
+notes do not touch. Where the notes find nothing serious, change nothing. The tests must still be
+collected without error, and each must still fail on the program as it is now because the change
+is not made yet."""
+
+_Q_BUILD = """The program described by SPEC.md exists and passes its tests up to build stage S{last}. Build
+stage S{num}: the subsection `### S{num}` of `## Behaviour` in SPEC.md and the criteria {labels}.
+It delivers this request of the owner:
+
+{request}
+
+- Read {tests} first: these are the stage's acceptance tests, and they fail now. Then find the
+  source that has to change with grep and read only those parts.
+- Change the program, not the tests. Where a point of the request is one instance of a wider gap,
+  close the gap in the code, not only the instance a test shows.
+- Everything the earlier stages built must keep working: the whole test suite is run once your
+  own check has passed, and a change that breaks an earlier test is not accepted."""
+
+
+def is_small(project: Path, request: str) -> bool:
+    """One question to the coder model: is this change one stage with nothing to try out first?
+    No answer, or an unreadable one, means no."""
+    from .work import ask_model
+    spec = (project / "SPEC.md").read_text(errors="replace")
+    stages = spec.split("## Build stages", 1)[-1].split("\n## ", 1)[0].strip()
+    text = (f"# The program, as its build stages\n\n{stages[:5000]}\n\n# The change the owner asks for\n\n"
+            f"{request[:12000]}")
+    schema = {"type": "object", "required": ["why", "small"],
+              "properties": {"why": {"type": "string"}, "small": {"type": "boolean"}}}
+    for _ in range(2):                  # asked again once: an unanswered question costs half an hour of planning
+        reply = ask_model("coder", _SMALL, text, max_tokens=4000, fallback=False, schema=schema)
+        try:
+            ans = json.loads(reply)
+            print(f"[plan] small change: {'yes' if ans['small'] is True else 'no'} - {str(ans.get('why', ''))[:300]}", flush=True)
+            return ans["small"] is True
+        except (ValueError, KeyError, TypeError):
+            print(f"[plan] the question whether the change is small got no usable answer: {reply[:200]!r}", flush=True)
+    return False
+
+
+def change_is_quick(project: Path, goal: Path, force: bool | None = None) -> bool:
+    """Whether this change takes the short way. A change that was begun keeps the way it began with."""
+    ch, request = _change_state(project), goal.read_text().strip()
+    if ch and request in (project / "GOAL.md").read_text():
+        return bool(ch.get("quick"))
+    return force if force is not None else is_small(project, request)
+
+
+def _add_stage(spec: str, num: int, n: int) -> str:
+    head, sep, rest = spec.partition("## Build stages")
+    body, nxt, tail = rest.partition("\n## ")
+    return (head + sep + body.rstrip("\n") + f"\n- S{num} — Change request {n}: everything the section "
+            f"`## Change request {n}` of GOAL.md asks, as one stage.\n" + nxt + tail)
+
+
+def write_quick_plan(project: Path) -> Path:
+    """The build plan of a small change: one task, written from what the planning sessions left.
+    No session is needed to say `build the stage whose tests are in this file`."""
+    ch = _change_state(project)
+    n, num, path = ch["n"], ch["last_stage"] + 1, project / "plan.toml"
+    old = path.read_text()
+    if re.search(rf'^id\s*=\s*"c{n}-', old, re.M):          # a resumed run: the plan is there
+        return path
+    head = old.split("[[task]]", 1)[0].rstrip() + "\n"
+    if not re.search(r"^regress\s*=", head, re.M):
+        head += 'regress = "./build.sh && uv run pytest -q -x"\n'
+    regress = tomllib.loads(head)["project"]["regress"]
+    files = [f"tests/{f.name}" for f in sorted((project / "tests").glob(f"test_{num:02d}_*.py"))]
+    request = (project / "GOAL.md").read_text().split(f"## Change request {n}", 1)[-1].strip()
+    prompt = _Q_BUILD.format(last=ch["last_stage"], num=num, request=request[:6000], tests=", ".join(files),
+                             labels=", ".join(criteria_by_stage((project / "SPEC.md").read_text()).get(num, [])))
+    path.write_text(f'{head}\n[[task]]\nid = "c{n}-s{num}-change"\ncheck = {json.dumps(regress + " " + " ".join(files))}\n'
+                    f"prompt = {json.dumps(prompt, ensure_ascii=False)}\n")
+    return path
+
+
 def _change_state(project: Path) -> dict:
     f = project / ".localmotive" / "change.json"
     return json.loads(f.read_text()) if f.exists() else {}
 
 
-def write_change(project: Path, goal: Path, model: str = "localmotive/coder") -> Path:
-    """First planning phase of a change to a program this pipeline built: feasibility, spec revision, review."""
+def write_change(project: Path, goal: Path, model: str = "localmotive/coder", quick: bool = False) -> Path:
+    """First planning phase of a change to a program this pipeline built: feasibility, spec revision, review.
+    With `quick` the change is one stage, entered in SPEC.md here, and the phase is its specification."""
     state = project / ".localmotive"
     spec, request = (project / "SPEC.md").read_text(), goal.read_text().strip()
     goal_md = (project / "GOAL.md").read_text()
     ch = _change_state(project)
     if request not in goal_md:                      # otherwise this is a resumed run of the same change
         ch = {"n": ch.get("n", 1) + 1, "last_stage": max(stage_numbers(spec)), "acs": _criteria(spec),
-              "last_ac": max(int(c[3:]) for c in _criteria(spec)), "spec_lines": spec.count("\n")}
+              "last_ac": max(int(c[3:]) for c in _criteria(spec)), "spec_lines": spec.count("\n"), "quick": quick}
         (project / "GOAL.md").write_text(goal_md.rstrip() + f"\n\n## Change request {ch['n']}\n\n{request}\n")
         (state / "change.json").write_text(json.dumps(ch))
         shutil.copyfile(project / "plan.toml", state / f"plan-before-c{ch['n']}.toml")
+    if ch.get("quick"):
+        if ch["last_stage"] + 1 not in stage_numbers(spec):
+            (project / "SPEC.md").write_text(_add_stage(spec, ch["last_stage"] + 1, ch["n"]))
+        return write_change_spec(project, model)
     (state / "environment.md").write_text(probe_environment())
     n = ch["n"]
     f = dict(n=n, last_stage=ch["last_stage"], next_stage=ch["last_stage"] + 1, next_ac=ch["last_ac"] + 1,
@@ -614,6 +756,14 @@ def write_change_spec(project: Path, model: str = "localmotive/coder") -> Path:
     ch = _change_state(project)
     n, ex, spec = ch["n"], _expect_file(project), (project / "SPEC.md").read_text()
     by_stage, parts = _expect_by_stage(project), [_change_head(model, ex)]
+    if ch.get("quick"):
+        num = ch["last_stage"] + 1
+        path = project / ".localmotive" / f"change{n}s.toml"
+        path.write_text(f'[project]\ndir = ".."\nmodel = "{model}"\ncontext = ["GOAL.md", "SPEC.md"]\nattempts = 3\n'
+                        'timeout_s = 1800\ncheck_timeout_s = 600\nmemory_max = "16G"\nrecover = false\n\n'
+                        + _task(f"c{n}-spec-s{num}", f"localmotive verify spec-stage --dir . --stage {num}",
+                                _Q_SPEC.format(n=n, num=num) + _samples_note(project)))
+        return path
     for num, line in _stage_lines(spec).items():
         if num > ch["last_stage"]:
             parts.append(_task(f"c{n}-spec-s{num}", f"localmotive verify spec-stage --dir . --stage {num}",
@@ -682,6 +832,14 @@ def write_change_tests(project: Path, model: str = "localmotive/coder") -> Path:
             parts.append(_task(f"c{n}-tests-s{num}", f"localmotive verify tests --dir . --stage {num}",
                                _STAGE_TESTS.format(num=num, criteria=", ".join(labels)) + extra, parallel=True))
     new_files = [f"tests/test_{num:02d}_*.py" for num in stage_numbers(spec) if num > ch["last_stage"]]
+    if ch.get("quick"):                 # one review of specification and tests together; the plan is not a session
+        num = ch["last_stage"] + 1
+        parts.append(_task(f"c{n}-review", f"localmotive verify spec --dir . && localmotive verify tests --dir . --stage {num}",
+                           _Q_REVISE.format(num=num), (["GOAL.md", "SPEC.md", *new_files, "tests/helpers.py"], _Q_REVIEW_ASK),
+                           stages=[num]))
+        path = project / ".localmotive" / f"change{n}b.toml"
+        path.write_text("\n".join(parts))
+        return path
     parts += [_task(f"c{n}-tests-review", "localmotive verify tests --dir .", _TESTS_REVISE,
                     (["SPEC.md", *new_files, "tests/helpers.py"], _TESTS_REVIEW_ASK),
                     stages=[k for k in stage_numbers(spec) if k > ch["last_stage"]]),
@@ -1041,7 +1199,7 @@ def verify(kind: str, project: Path, plan: str = "plan.toml", replaced: str | No
             if wrong:
                 bad.append(f"every task id must start with `c{ch['n']}-` (the earlier tasks are done and must "
                            "not be listed): " + ", ".join(wrong[:8]))
-            if not 2 <= len(tasks) <= 30:
+            if not 1 <= len(tasks) <= 30:
                 bad.append(f"{len(tasks)} tasks; expected one per new build stage")
         elif not replaced and not 4 <= len(tasks) <= 30:
             bad.append(f"{len(tasks)} tasks; expected between 6 and 20")

@@ -91,11 +91,19 @@ def _plan(a) -> int:
         if not (project / "SPEC.md").exists() or not (project / "plan.toml").exists():
             print("--extend needs a project that `localmotive plan` already built", file=sys.stderr)
             return 2
-        code = run_plan(write_change(project, Path(a.goal), a.model))
-        if code == 0:
+        from .planner import change_is_quick, write_quick_plan
+        quick = change_is_quick(project, Path(a.goal), True if getattr(a, "quick", False)
+                                else False if getattr(a, "full", False) else None)
+        print("[plan] a small change: specification, tests, one review, then the build" if quick else
+              "[plan] a change planned in full: expectations, feasibility, stages, then specification and tests",
+              flush=True)
+        code = run_plan(write_change(project, Path(a.goal), a.model, quick=quick))
+        if code == 0 and not quick:
             code = run_plan(write_change_spec(project, a.model))
         if code == 0:
             code = run_plan(write_change_tests(project, a.model))
+        if code == 0 and quick:
+            write_quick_plan(project)
     else:
         code = run_plan(write_bootstrap(project, Path(a.goal), a.model))
         if code == 0:
@@ -285,6 +293,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--extend", action="store_true",
                    help="GOAL is a change request for a project this command already built in --dir")
     s.add_argument("--ignore-preflight", action="store_true", help="plan even if the machine check finds a fault")
+    s.add_argument("--quick", action="store_true",
+                   help="with --extend: plan the change as one stage (specification, tests, one review); "
+                        "by default the coder model is asked whether the change is that small")
+    s.add_argument("--full", action="store_true", help="with --extend: always plan the change in full")
     s.add_argument("--no-challenge", action="store_true",
                    help="with --build: do not attack the finished program and repair what is confirmed")
     s.set_defaults(fn=_plan)

@@ -261,6 +261,17 @@ outside the tests:
   printed before an error, `SET k v EX 0` accepted). One hand-in rested on a wrong belief about
   the reference behaviour, and a reviewer threw it out. A second model as hunter was worse than
   none: 37 minutes and nothing handed in, where the coder model needed 4 to 17.
+- **Small changes take a short way** (`plan --extend`; `--quick` and `--full` force either way).
+  A change used to pass nine planning sessions whatever its size: expectations and their review,
+  feasibility, stages, specification and its review, tests and their review, the plan. On three
+  real repairs that was 33 to 41 minutes of planning for 10 to 19 minutes of coding. Now the
+  coder model is first asked one question: is this something one programmer does in one sitting,
+  with nothing to try out first? If so the change is one build stage: a session specifies it,
+  a session writes its tests (which must fail on the program as it is), two reviewers read both
+  at once and a session revises, and the one-task build plan is written by the runner itself.
+  A real request (code inside a list item in a Markdown converter) took 11 minutes from the
+  request to all probes passing, 8 of them in the review. No answer to the question means the
+  full way.
 - **Audit**: after a task's check passes, a reviewer compares the diff with the task. On the last
   attempt a second reviewer decides, and tests are changed only when two reviewers find them wrong.
 
